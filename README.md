@@ -41,6 +41,9 @@ Then edit `.env`:
 uvicorn app.main:app --reload
 ```
 
+On first start the app creates a SQLite file, `dme_orders.db`, in the project folder. There are no
+migrations: if the schema changes, delete that file and restart.
+
 Open http://localhost:8000/docs for interactive API docs, or check liveness:
 
 ```bash

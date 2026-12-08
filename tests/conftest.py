@@ -5,12 +5,43 @@ os.environ.setdefault("JWT_SECRET", "test-secret-not-for-production")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_dme_orders.db")
 os.environ["GEMINI_API_KEY"] = ""
 
+from collections.abc import Iterator  # noqa: E402
+
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
 
+from app import models  # noqa: E402, F401  (registers tables)
+from app.db import Base, SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def fresh_db() -> Iterator[None]:
+    """Every test starts with empty tables."""
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    yield
+    Base.metadata.drop_all(bind=engine)
+
+
 @pytest.fixture
-def client() -> TestClient:
-    return TestClient(app)
+def db() -> Iterator[Session]:
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+@pytest.fixture
+def client() -> Iterator[TestClient]:
+    with TestClient(app) as c:  # `with` runs the app's startup (table creation)
+        yield c
+
+
+def pytest_sessionfinish(session, exitstatus):
+    engine.dispose()
+    db_file = engine.url.database
+    if db_file and os.path.exists(db_file):
+        os.remove(db_file)
