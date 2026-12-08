@@ -6,8 +6,10 @@ issue), never kept "just in case". Checks:
   2. the page exists in this PDF;
   3. the value appears inside its own quote (catches "Maria" quoted as "Marie Curie");
   4. on pages with a text layer, the quote appears in that page's text.
-Pages without a text layer (scans) can't be checked here: the value is kept but marked
-"unverified", which blocks the order from being complete until a human confirms it.
+Pages without a text layer (scans) can't be checked here: the value is marked "unverified".
+The pipeline then runs the blind transcription check (pipeline.verify_scanned): a match makes
+it "verified"; a mismatch, error, timeout or rate limit makes the value null. A failed check
+never lets a value through.
 """
 
 import re
@@ -49,6 +51,17 @@ def value_in_text(value: str, text: str, digits_only: bool = False) -> bool:
         return bool(d) and d in _digits(text)
     v = normalize(value)
     return v.strip() != "" and v in normalize(text)
+
+
+def transcription_confirms(value: str, quote: str, transcription: str | None, digits_only: bool = False) -> bool:
+    """Deterministic comparison for the blind transcription check (scanned pages).
+
+    The independently transcribed text must contain both the whole quote and the value. The
+    transcriber's own opinion is never asked for; only what it wrote is compared.
+    """
+    if not transcription or not transcription.strip():
+        return False
+    return value_in_text(quote, transcription) and value_in_text(value, transcription, digits_only)
 
 
 def check_claim(claim: ClaimedField, texts: list[str], digits_only: bool = False) -> EvidenceResult:

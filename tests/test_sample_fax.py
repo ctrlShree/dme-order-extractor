@@ -44,19 +44,26 @@ def assert_safety_properties(order: dict) -> None:
     assert order["patient_last_name"] in (None, "Curie")
     assert order["patient_dob"] in (None, "1900-12-05")
 
-    # A scanned fax can never be complete without a human: nothing on it can be verified.
+    # The NPI is invalid, so the order can't be complete.
     assert order["status"] == "needs_review"
 
-    # No fabrication: every stored value appears in the quote the model gave for it.
+    # No fabrication: every stored value appears in its quote, and the blind check confirmed it.
     for name, f in fields.items():
         if order[name] is not None:
             assert f["raw_text"] and value_in_text(f["claimed_value"], f["raw_text"], digits_only=name == "provider_npi")
-            assert f["evidence"] == "unverified"
+            assert f["evidence"] == "verified"
 
 
 def test_sample_fax_regression_mocked(client, auth_headers, monkeypatch):
     captured = ModelOutput.model_validate_json(CAPTURED_OUTPUT.read_text(encoding="utf-8"))
     monkeypatch.setattr(llm, "extract_fields", lambda pdf_bytes: captured)
+    checked = []
+
+    def checker(page_pdf, quote):  # transcribes each line as printed on the fax
+        checked.append(quote)
+        return quote
+
+    monkeypatch.setattr(llm, "transcribe_quote", checker)
 
     r = upload_sample(client, auth_headers)
     assert r.status_code == 201
@@ -70,6 +77,9 @@ def test_sample_fax_regression_mocked(client, auth_headers, monkeypatch):
     assert order["provider_credentials"] == "D.P.M"
     assert order["extraction"]["page_count"] == 4
     assert order["source_filename"] == SAMPLE_FAX.name
+
+    # The invalid NPI is never sent for checking; the shared "Marie Curie" quote is checked once.
+    assert sorted(checked) == ["12/05/1900", "Arjun Raj D.P.M", "Marie Curie"]
 
     fields = order["extraction"]["fields"]
     npi = fields["provider_npi"]

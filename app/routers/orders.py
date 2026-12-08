@@ -11,7 +11,7 @@ from app.auth import get_current_user
 from app.config import get_settings
 from app.db import get_db
 from app.extraction.llm import ExtractionMalformed, ExtractionUnavailable
-from app.extraction.pdf_text import InvalidPdf, NotAPdf, open_pdf, page_texts
+from app.extraction.pdf_text import InvalidPdf, NotAPdf, open_pdf
 from app.extraction.pipeline import extract_order, status_from_report
 from app.extraction.validate import REQUIRED_FIELDS, validate_fields
 from app.models import Order, User
@@ -118,7 +118,7 @@ async def upload_order(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
 
     try:
-        outcome = extract_order(data, page_texts(reader))
+        outcome = extract_order(data, reader)
     except ExtractionUnavailable as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"Extraction unavailable: {exc}")
     except ExtractionMalformed as exc:

@@ -151,13 +151,21 @@ How it behaves:
   - the page doesn't exist,
   - the value isn't inside its own quote, or
   - on digital PDFs, the quote isn't in that page's text.
-- **Scanned faxes** have no text layer to check quotes against, so their values are kept but marked
-  `"evidence": "unverified"`, and the order stays `needs_review`. To confirm a value, `PATCH` the field;
-  sending the same value counts as confirming it.
+- **Scanned faxes** have no text layer to check quotes against, so each value gets a second, blind check.
+  - The checker gets only that one page and the quote. It doesn't see the value, the field name or
+    anything else from the first answer.
+  - It must transcribe what is printed there.
+  - Our code then checks that the transcription contains the quote and the value. If so, the field is
+    `"evidence": "verified"`.
+  - On a mismatch, timeout, rate limit or any other error, the value is stored as **null** with the
+    reason. The upload still succeeds, with status `needs_review`.
+- **To fill in or confirm a value**, `PATCH` the field. Sending the extracted value unchanged counts as
+  confirming it.
 - **If pages disagree** on a field (e.g. two different DOBs), it is stored as null with the conflict
   noted. The service never picks one.
 
-A typical upload takes 15–30 seconds.
+A typical upload takes 20–40 seconds: one extraction call, plus up to 5 parallel check calls for a
+scanned fax.
 
 **macOS / Linux (bash)**
 ```bash
@@ -204,6 +212,23 @@ $env:GEMINI_API_KEY = "your-key"; pytest -m live -rs; Remove-Item Env:GEMINI_API
 
 If Gemini is rate-limited or down, the live test is skipped with the reason. If Gemini rejects the request
 itself (bad model name, bad key), the test fails.
+
+## Design decisions
+
+- **The model's answer is a claim, not data.** Every value must come with the exact text it was read
+  from and its page. Code checks that the value is inside that quote, and that the quote is on that page.
+  This uses the PDF's text layer when there is one, and the blind transcription check on scans.
+  Anything that fails is stored as null with the reason. A wrong value means a denied claim or a
+  delayed patient, so an empty, flagged field is the safer failure.
+- **The scanned-page check is not fully independent.** Both the extraction and the check use the same
+  Gemini model, so the same model could misread the same smudge the same way twice. The check catches
+  fabricated values, values that don't match their quote, and quotes that aren't on the page. It
+  doesn't catch every misreading.
+  - In a live test on the sample fax, it rejected all three fabricated quotes:
+    - a name not on the page,
+    - the NPI with its check digit "corrected" to pass Luhn (it transcribed the real digit instead),
+    - a one-letter misspelling of the patient's name.
+  - Orders marked `needs_review` still need a human.
 
 ## Data privacy note
 

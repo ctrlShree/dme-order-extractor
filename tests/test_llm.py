@@ -135,3 +135,40 @@ def test_parse_accepts_valid_output():
     out = parse_model_output(VALID_JSON)
     assert out.patient_first_name.source_quote == SECRET_NAME
     assert out.conflicts == []
+
+
+# ---------------- Blind transcription call ----------------
+
+def test_transcribe_sends_only_the_page_and_quote(configured):
+    fake = configured(result=json.dumps({"transcription": "Prescriber NPI: 1234567893"}))
+    out = llm.transcribe_quote(b"%PDF-one-page", "NPI: 1234567893")
+    assert out == "Prescriber NPI: 1234567893"
+
+    contents = fake.calls[0]["contents"]
+    assert len(contents) == 2
+    assert contents[0].inline_data.data == b"%PDF-one-page"
+    prompt = contents[1]
+    assert "<<<NPI: 1234567893>>>" in prompt
+    assert prompt == llm.TRANSCRIBE_PROMPT.format(quote="NPI: 1234567893")  # nothing else added
+    assert fake.calls[0]["config"].temperature == 0
+    assert fake.calls[0]["config"].response_json_schema == llm.Transcription.model_json_schema()
+
+
+def test_transcribe_null_means_not_found(configured):
+    configured(result=json.dumps({"transcription": None}))
+    assert llm.transcribe_quote(b"%PDF-", "x") is None
+
+
+@pytest.mark.parametrize(
+    "text", ["", "{bad", json.dumps({"transcription": "x", "present": True}), json.dumps({"verdict": "yes"})]
+)
+def test_transcribe_rejects_malformed_or_verdict_output(configured, text):
+    configured(result=text)
+    with pytest.raises(ExtractionMalformed):
+        llm.transcribe_quote(b"%PDF-", "x")
+
+
+def test_transcribe_rate_limit_is_unavailable(configured):
+    configured(error=_client_error(429, "RESOURCE_EXHAUSTED"))
+    with pytest.raises(ExtractionUnavailable, match="429"):
+        llm.transcribe_quote(b"%PDF-", "x")

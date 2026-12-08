@@ -229,24 +229,146 @@ def test_visit_date_conflict_is_a_document_warning(client, auth_headers, fake_mo
     assert "Visit date differs" in o["extraction"]["document_warnings"][0]
 
 
-# ---------------- Scanned pages: unverified until a human confirms ----------------
+# ---------------- Scanned pages: blind transcription check ----------------
 
-def test_scanned_pdf_values_are_kept_but_unverified_and_block_complete(client, auth_headers, fake_model):
+@pytest.fixture
+def fake_checker(monkeypatch):
+    """Replace llm.transcribe_quote. By default it transcribes the line as printed (= the quote).
+    Set `.answer` to a function quote -> transcription, or `.error` to an exception."""
+
+    class Checker:
+        answer = staticmethod(lambda quote: f"  {quote}  ")
+        error: Exception | None = None
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            if self.error:
+                raise self.error
+            return self.answer(args[1])
+
+    checker = Checker()
+    monkeypatch.setattr(llm, "transcribe_quote", checker)
+    return checker
+
+
+def test_scanned_values_confirmed_by_checker_are_verified(client, auth_headers, fake_model, fake_checker):
     fake_model.output = good_output()
     o = upload(client, auth_headers, blank_pdf()).json()
-    assert o["patient_first_name"] == "Ada"  # kept for the reviewer...
-    assert o["status"] == "needs_review"  # ...but never complete on its own
-    f = o["extraction"]["fields"]["patient_first_name"]
-    assert f["evidence"] == "unverified"
-    assert "no text layer" in f["issues"][0]
+    assert o["status"] == "complete"
+    for name, f in o["extraction"]["fields"].items():
+        assert f["evidence"] == "verified", name
+        assert f["issues"] == []
 
 
-def test_human_confirming_every_unverified_field_completes_order(client, auth_headers, fake_model):
+def test_checker_receives_only_the_cited_page_and_the_quote(client, auth_headers, fake_model, fake_checker):
+    """The check must not see the extracted value, the field name or the rest of the model's answer."""
+    import io
+
+    from pypdf import PdfReader, PdfWriter
+
+    # Three blank pages of different widths, so we can tell which page was sent.
+    writer = PdfWriter()
+    for width in (300, 400, 500):
+        writer.add_blank_page(width=width, height=792)
+    buf = io.BytesIO()
+    writer.write(buf)
+
+    fake_model.output = good_output(provider_npi=claim("1234567893", "NPI: 1234567893", page=3))
+    upload(client, auth_headers, buf.getvalue())
+
+    for args, kwargs in fake_checker.calls:
+        assert kwargs == {} and len(args) == 2  # exactly (page_pdf, quote)
+        page_pdf, quote = args
+        pages = PdfReader(io.BytesIO(page_pdf)).pages
+        assert len(pages) == 1  # one page, never the whole document
+        if quote == "NPI: 1234567893":
+            assert float(pages[0].mediabox.width) == 500  # page 3, as cited
+    quotes = [args[1] for args, _ in fake_checker.calls]
+    assert "NPI: 1234567893" in quotes
+
+
+def test_real_transcribe_quote_takes_only_page_and_quote():
+    import inspect
+
+    from app.extraction.llm import transcribe_quote
+
+    assert list(inspect.signature(transcribe_quote).parameters) == ["page_pdf", "quote"]
+
+
+def test_identical_quotes_are_checked_once(client, auth_headers, fake_model, fake_checker):
+    fake_model.output = good_output()  # first and last name share the quote "Ada Lovelace"
+    upload(client, auth_headers, blank_pdf())
+    quotes = [args[1] for args, _ in fake_checker.calls]
+    assert quotes.count("Ada Lovelace") == 1
+    assert len(quotes) == 4
+
+
+def test_invalid_values_and_text_layer_pages_are_not_sent_to_checker(client, auth_headers, fake_model, fake_checker):
+    fake_model.output = good_output(provider_npi=claim("9182734556", "NPI: 9182734556"))
+    upload(client, auth_headers, blank_pdf())
+    assert "NPI: 9182734556" not in [args[1] for args, _ in fake_checker.calls]  # null anyway (Luhn)
+
+    fake_checker.calls.clear()
+    fake_model.output = good_output()
+    upload(client, auth_headers, text_order())
+    assert fake_checker.calls == []  # text layer already verified deterministically
+
+
+@pytest.mark.parametrize(
+    "answer, reason",
+    [
+        (lambda q: q.replace("Lovelace", "Lovelase"), "does not match"),  # page shows different text
+        (lambda q: None, "found no such text"),  # nothing like it on the page
+        (lambda q: "", "found no such text"),
+        (lambda q: q.split()[0], "does not match"),  # only part of the quote
+    ],
+)
+def test_checker_mismatch_nulls_the_value(client, auth_headers, fake_model, fake_checker, answer, reason):
+    fake_checker.answer = staticmethod(answer)
+    fake_model.output = good_output()
+    o = upload(client, auth_headers, blank_pdf()).json()
+    f = o["extraction"]["fields"]["patient_last_name"]
+    assert o["patient_last_name"] is None
+    assert f["evidence"] == "none"
+    assert any("Verification failed" in i and reason in i for i in f["issues"])
+    assert o["status"] == "needs_review"
+
+
+@pytest.mark.parametrize(
+    "error, reason",
+    [
+        (ExtractionUnavailable("Gemini rate limit or quota exceeded (429); try again later"), "429"),
+        (ExtractionUnavailable("Gemini did not answer within 60s"), "did not answer"),
+        (ExtractionMalformed("response did not match the schema at: transcription"), "schema"),
+        (RuntimeError("Ada Lovelace"), "unexpected RuntimeError"),
+    ],
+)
+def test_checker_failure_nulls_every_value_but_upload_succeeds(
+    client, auth_headers, fake_model, fake_checker, error, reason
+):
+    fake_checker.error = error
+    fake_model.output = good_output()
+    r = upload(client, auth_headers, blank_pdf())
+    assert r.status_code == 201  # the extraction itself succeeded
+    o = r.json()
+    assert o["status"] == "needs_review"
+    for name, f in o["extraction"]["fields"].items():
+        assert o[name] is None, name  # a failed check never lets a value through
+        assert any("Verification failed" in i and reason in i for i in f["issues"])
+        if isinstance(error, RuntimeError):
+            assert not any("Ada Lovelace" in i for i in f["issues"])  # exception text may be PHI
+
+
+def test_human_can_fill_fields_after_failed_check(client, auth_headers, fake_model, fake_checker):
+    fake_checker.error = ExtractionUnavailable("429")
     fake_model.output = good_output()
     o = upload(client, auth_headers, blank_pdf()).json()
 
     r = client.patch(f"/orders/{o['id']}", json={"patient_first_name": "Ada"}, headers=auth_headers)
-    assert r.json()["status"] == "needs_review"  # other fields still unverified
+    assert r.json()["status"] == "needs_review"  # other fields still empty
 
     confirm = {
         "patient_last_name": "Lovelace",
@@ -279,9 +401,17 @@ def test_unreal_document_date_is_ignored_with_warning(client, auth_headers, fake
     assert "could not be confirmed" in o["extraction"]["document_warnings"][0]
 
 
-def test_sample_fixture_passes_file_checks(client, auth_headers, fake_model):
+def test_sample_fixture_passes_file_checks(client, auth_headers, fake_model, fake_checker):
     fake_model.output = good_output()
     r = upload(client, auth_headers, FIXTURE.read_bytes(), filename=FIXTURE.name)
     assert r.status_code == 201
     assert r.json()["extraction"]["page_count"] == 4
-    assert r.json()["status"] == "needs_review"  # scanned fax: nothing verified automatically
+
+
+def test_without_checker_scanned_values_stay_unverified_and_block_complete():
+    """check_claims without a verifier (the step-7 behaviour) must still never mark a scan complete."""
+    from app.extraction.pipeline import check_claims
+
+    outcome = check_claims(good_output(), texts=[""])
+    assert outcome.status == "needs_review"
+    assert outcome.report["fields"]["patient_first_name"]["evidence"] == "unverified"

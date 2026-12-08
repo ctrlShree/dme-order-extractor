@@ -110,7 +110,13 @@ def _client(api_key: str) -> genai.Client:
     )
 
 
-def extract_fields(pdf_bytes: bytes) -> ModelOutput:
+
+
+def _generate(contents: list, response_model: type[BaseModel]) -> str | None:
+    """One Gemini call with a strict JSON schema. Returns the raw reply text.
+
+    Raises ExtractionUnavailable for configuration, quota, server and network problems.
+    """
     settings = get_settings()
     if not settings.gemini_api_key:
         raise ExtractionUnavailable("GEMINI_API_KEY is not set")
@@ -123,13 +129,13 @@ def extract_fields(pdf_bytes: bytes) -> ModelOutput:
     try:
         response = client.models.generate_content(
             model=settings.gemini_model,
-            contents=[types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"), PROMPT],
+            contents=contents,
             config=types.GenerateContentConfig(
                 temperature=0,
                 response_mime_type="application/json",
                 # Full JSON Schema (incl. additionalProperties: false). The older `response_schema`
-                # field rejects that keyword. The reply is still parsed strictly below.
-                response_json_schema=ModelOutput.model_json_schema(),
+                # field rejects that keyword. The reply is still parsed strictly by the caller.
+                response_json_schema=response_model.model_json_schema(),
             ),
         )
     except genai_errors.ClientError as exc:
@@ -145,17 +151,59 @@ def extract_fields(pdf_bytes: bytes) -> ModelOutput:
         raise ExtractionUnavailable(f"Could not reach Gemini ({type(exc).__name__})") from None
     finally:
         client.close()
+    return getattr(response, "text", None)
 
-    return parse_model_output(getattr(response, "text", None))
 
-
-def parse_model_output(text: str | None) -> ModelOutput:
-    """Strictly parse the model's JSON. Malformed output is rejected, never repaired."""
+def _parse_strict(text: str | None, model: type[BaseModel]):
+    """Strictly parse JSON into `model`. Malformed output is rejected, never repaired."""
     if not text:
         raise ExtractionMalformed("empty response (possibly blocked by a safety filter)")
     try:
-        return ModelOutput.model_validate_json(text)
+        return model.model_validate_json(text)
     except ValidationError as exc:
         # Report only where the schema broke, never the values (they may be PHI).
         locations = sorted({".".join(str(p) for p in err["loc"]) or "<root>" for err in exc.errors()})
         raise ExtractionMalformed(f"response did not match the schema at: {', '.join(locations[:5])}") from None
+
+
+def parse_model_output(text: str | None) -> ModelOutput:
+    return _parse_strict(text, ModelOutput)
+
+
+def extract_fields(pdf_bytes: bytes) -> ModelOutput:
+    pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
+    return parse_model_output(_generate([pdf_part, PROMPT], ModelOutput))
+
+
+# ---------------- Blind transcription check (scanned pages) ----------------
+
+class Transcription(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transcription: str | None = Field(
+        description="The full printed line(s) at that spot, exactly as printed on the page; null if not present"
+    )
+
+
+TRANSCRIBE_PROMPT = """\
+This is a single page of a scanned document. Below is a short text snippet. Find where text like it
+is printed on this page and transcribe the COMPLETE printed line (or lines) at that spot, character
+for character, exactly as printed on the page. Copy the page, not the snippet: if the page shows
+different characters, digits or spelling than the snippet, write what the page shows.
+If nothing like the snippet is printed on this page, return null. Never guess, correct or complete text.
+
+Snippet: <<<{quote}>>>
+"""
+
+
+def transcribe_quote(page_pdf: bytes, quote: str) -> str | None:
+    """Ask the model to transcribe what is printed where `quote` claims to be.
+
+    Deliberately receives only one page and the quote: never the field name, the extracted value,
+    or anything else from the extraction answer. Returns the transcription (None if absent).
+    The caller compares it deterministically; the model's reply is never treated as a verdict.
+    Raises ExtractionUnavailable / ExtractionMalformed like extract_fields.
+    """
+    page_part = types.Part.from_bytes(data=page_pdf, mime_type="application/pdf")
+    text = _generate([page_part, TRANSCRIBE_PROMPT.format(quote=quote)], Transcription)
+    return _parse_strict(text, Transcription).transcription

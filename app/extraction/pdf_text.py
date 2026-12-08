@@ -2,7 +2,7 @@
 
 import io
 
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PyPdfError
 
 PDF_MAGIC = b"%PDF-"
@@ -25,6 +25,15 @@ def page_texts(reader: PdfReader) -> list[str]:
         except Exception:  # a broken text layer is treated as no text layer, never as evidence
             texts.append("")
     return texts
+
+
+def single_page_pdf(reader: PdfReader, page_number: int) -> bytes:
+    """A new PDF containing only `page_number` (1-based) of `reader`."""
+    writer = PdfWriter()
+    writer.add_page(reader.pages[page_number - 1])
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
 
 
 def open_pdf(data: bytes) -> PdfReader:
