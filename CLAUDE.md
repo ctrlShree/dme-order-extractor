@@ -116,7 +116,9 @@ The prompt and post-processing must enforce these:
 ## Known traps in the sample PDF (`DME_Patient_Demo_Document_CPAP_fax.pdf`)
 
 Use this as a regression test. Expected behavior:
-- Patient: Marie Curie, DOB `12/05/1900` (valid date; age 124 → warning only).
+- Patient: Marie Curie, DOB `12/05/1900` (valid date). The fax prints "AGE: 124", but her computed age on
+  the 02/24/24 visit is 123. Measure age from the DOB as of the document date, never read it off the page;
+  over 120 → warning only.
 - Prescriber on page 1 is **Arjun Raj, D.P.M.** Page 2/3 mention **Gregory House MD** as referring
   physician and reviewer: he is *not* the ordering provider.
 - Prescriber NPI printed as `9182734556`, which **fails the Luhn check** (expected check digit is 5).
