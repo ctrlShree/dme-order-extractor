@@ -271,6 +271,9 @@ itself (bad model name, bad key), the test fails.
 - **Only 429s are retried.** On a slow Gemini day, 504s and timeouts make the scan check fail closed,
   so a scanned upload can come back with every field null and `needs_review`. A production version
   would retry 5xx errors with backoff, or keep the value as unverified for human review.
+- **Flash-Lite models are not reliable for verification.** With `GEMINI_MODEL` set to a Flash-Lite
+  model, the scan check may transcribe only the first line of a multi-line quote (the label but not
+  the value below it), so those values fail closed and come back null. Use `gemini-3.5-flash`.
 - **SQLite with no migrations.** Fine for a single local process. Swapping `DATABASE_URL` to Postgres
   is a one-line change, but schema changes need the DB file deleted.
 
