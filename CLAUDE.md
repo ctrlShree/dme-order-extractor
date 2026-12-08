@@ -9,7 +9,7 @@ orders as scanned PDFs; this service extracts key fields, validates them, and st
 records. A wrong value means a denied claim or a delayed patient, so **correctness beats coverage**:
 a field we leave empty and flag is better than a field we fill in wrongly.
 
-This is a timeboxed (3-hour) take-home for GenHealth. Reviewers will:
+This is a timeboxed (2-hour) take-home for GenHealth. Reviewers will:
 - run it locally by following `README.md` only,
 - upload PDFs we have never seen (scanned faxes, messy multi-page documents),
 - read the git history and the exported agent sessions.
@@ -142,7 +142,10 @@ Use this as a regression test. Expected behavior:
 
 ## Working style for agents
 
-- **Commit early and often**, one logical change per commit, with clear messages
+- **Never commit without explicit user approval.** At the end of each step, run `pytest`, show the
+  diff summary and the proposed commit message, then wait for a yes. Approving one commit doesn't
+  approve the next one.
+- Keep commits small, one logical change each, with clear messages
   (`feat: add NPI luhn validator`, `test: sample fax regression`). Reviewers read the history.
 - Write or update tests with each feature. Run `pytest` before every commit. Validators get unit tests
   with good and bad cases; the sample fax gets an end-to-end test (mock the LLM call in CI-style tests,

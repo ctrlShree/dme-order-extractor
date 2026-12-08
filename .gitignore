@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environments and secrets
+.venv/
+venv/
+.env
+
+# Local data: never commit the database or uploaded PDFs
+*.db
+*.sqlite
+*.sqlite3
+uploads/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
