@@ -1,0 +1,9 @@
+{
+  "patient_first_name": {"value": "Marie", "source_quote": "Marie Curie", "page": 1, "reason_if_null": null, "confidence": 1.0},
+  "patient_last_name": {"value": "Curie", "source_quote": "Marie Curie", "page": 1, "reason_if_null": null, "confidence": 1.0},
+  "patient_dob": {"value": "12/05/1900", "source_quote": "12/05/1900", "page": 1, "reason_if_null": null, "confidence": 1.0},
+  "provider_name": {"value": "Arjun Raj D.P.M", "source_quote": "Arjun Raj D.P.M", "page": 1, "reason_if_null": null, "confidence": 1.0},
+  "provider_npi": {"value": "9182734556", "source_quote": "Prescriber NPI: 9182734556", "page": 1, "reason_if_null": null, "confidence": 1.0},
+  "document_date": {"value": "2/30/24", "source_quote": "2/30/24", "page": 1, "reason_if_null": null, "confidence": 1.0},
+  "conflicts": [{"field": "visit_date", "values": ["02/24/24", "02/12/24"], "pages": [2, 2]}]
+}

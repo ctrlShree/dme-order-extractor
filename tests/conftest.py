@@ -3,6 +3,9 @@ import os
 # Test config must be set before the app is imported. Tests never need a real Gemini key.
 os.environ.setdefault("JWT_SECRET", "test-secret-not-for-production-0123456789")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_dme_orders.db")
+# The live Gemini test runs only if a key is exported in the shell (not merely present in .env),
+# so a plain `pytest` never spends quota or depends on the network. Every other test sees no key.
+LIVE_GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 os.environ["GEMINI_API_KEY"] = ""
 
 from collections.abc import Iterator  # noqa: E402

@@ -179,7 +179,31 @@ On Windows PowerShell 5.1, which has no `-Form`, use `curl.exe` with the bash ar
 pytest -q
 ```
 
-Tests mock the Gemini call and need no API key.
+The tests mock the Gemini call, so they need no API key or network access. Even with a key in `.env`,
+`pytest -q` won't call Gemini.
+
+`tests/test_sample_fax.py` is a regression test for the provided sample fax, which contains known traps:
+- a referring physician who is not the prescriber,
+- an NPI that fails its check digit,
+- a signature date that doesn't exist (2/30/24),
+- conflicting visit dates,
+- a blank page.
+
+The mocked version replays a real Gemini answer. To also run it against the live API, export your key in
+the shell (this costs one request from your quota):
+
+**macOS / Linux (bash)**
+```bash
+GEMINI_API_KEY=your-key pytest -m live -rs
+```
+
+**Windows (PowerShell)**
+```powershell
+$env:GEMINI_API_KEY = "your-key"; pytest -m live -rs; Remove-Item Env:GEMINI_API_KEY
+```
+
+If Gemini is rate-limited or down, the live test is skipped with the reason. If Gemini rejects the request
+itself (bad model name, bad key), the test fails.
 
 ## Data privacy note
 
