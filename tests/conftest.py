@@ -1,7 +1,7 @@
 import os
 
 # Test config must be set before the app is imported. Tests never need a real Gemini key.
-os.environ.setdefault("JWT_SECRET", "test-secret-not-for-production")
+os.environ.setdefault("JWT_SECRET", "test-secret-not-for-production-0123456789")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_dme_orders.db")
 os.environ["GEMINI_API_KEY"] = ""
 
@@ -38,6 +38,20 @@ def db() -> Iterator[Session]:
 def client() -> Iterator[TestClient]:
     with TestClient(app) as c:  # `with` runs the app's startup (table creation)
         yield c
+
+
+def register_and_login(client: TestClient, username: str, password: str = "correct-horse-1") -> dict:
+    """Create a user and return an Authorization header for them."""
+    r = client.post("/auth/register", json={"username": username, "password": password})
+    assert r.status_code == 201, r.text
+    r = client.post("/auth/token", data={"username": username, "password": password})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+@pytest.fixture
+def auth_headers(client: TestClient) -> dict:
+    return register_and_login(client, "alice")
 
 
 def pytest_sessionfinish(session, exitstatus):

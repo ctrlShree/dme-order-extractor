@@ -3,8 +3,8 @@
 A REST API for a durable medical equipment supplier. It takes faxed order PDFs, extracts the
 patient and ordering-provider fields, validates them, and stores them as `Order` records.
 
-> Status: work in progress. The app currently exposes only `GET /health`. Auth, orders and PDF
-> upload are added in later commits.
+> Status: work in progress. The app currently has `GET /health` and user registration/login.
+> Orders and PDF upload are added in later commits.
 
 ## Prerequisites
 
@@ -30,8 +30,9 @@ cp .env.example .env
 ```
 
 Then edit `.env`:
-- `JWT_SECRET` (required): any long random string. Generate one with
-  `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+- `JWT_SECRET` (required): a random string of at least 32 characters. Generate one with
+  `python -c "import secrets; print(secrets.token_urlsafe(48))"`. The app refuses to start if it's missing,
+  too short, or still the `.env.example` placeholder.
 - `GEMINI_API_KEY` and `GEMINI_MODEL` (optional, for upload). Model names change often, so check AI Studio
   for a current one.
 
@@ -48,6 +49,35 @@ Open http://localhost:8000/docs for interactive API docs, or check liveness:
 
 ```bash
 curl http://localhost:8000/health
+```
+
+## Register and log in
+
+Every `/orders` route needs a bearer token. Create a user, then exchange the username and password for a
+token. The token expires after 60 minutes. In `/docs`, the **Authorize** button does the same thing.
+
+**macOS / Linux (bash)**
+```bash
+curl -X POST http://localhost:8000/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"username": "demo", "password": "demo-password-1"}'
+
+TOKEN=$(curl -s -X POST http://localhost:8000/auth/token \
+  -d "username=demo&password=demo-password-1" | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+
+curl http://localhost:8000/auth/me -H "Authorization: Bearer $TOKEN"
+```
+
+**Windows (PowerShell)**
+```powershell
+Invoke-RestMethod -Method Post http://localhost:8000/auth/register `
+  -ContentType "application/json" `
+  -Body '{"username": "demo", "password": "demo-password-1"}'
+
+$TOKEN = (Invoke-RestMethod -Method Post http://localhost:8000/auth/token `
+  -Body @{ username = "demo"; password = "demo-password-1" }).access_token
+
+Invoke-RestMethod http://localhost:8000/auth/me -Headers @{ Authorization = "Bearer $TOKEN" }
 ```
 
 ## Test

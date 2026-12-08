@@ -5,6 +5,7 @@ from fastapi import FastAPI
 
 from app.config import get_settings
 from app.db import init_db
+from app.routers import auth as auth_router
 
 # Fail fast on missing required config (e.g. JWT_SECRET) instead of at first request.
 get_settings()
@@ -17,6 +18,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="DME Order Intake API", version="0.1.0", lifespan=lifespan)
+app.include_router(auth_router.router)
 
 
 @app.get("/health")
