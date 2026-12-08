@@ -34,26 +34,74 @@ class EvidenceResult:
         return bool(self.issues)
 
 
+# Punctuation that sits inside a word without separating it: "D.P.M" = "DPM", "O'Brien" = "OBrien".
+_INTRA_WORD = re.compile(r"[.'’`]")
+
+# A printed number: digits, optionally grouped by single spaces or dashes ("918-273-4556").
+_NUMBER = re.compile(r"\d(?:[ -]?\d)*")
+
+
 def normalize(text: str) -> str:
-    """Case-, accent-form-, punctuation- and whitespace-insensitive form for containment checks."""
+    """Case-, Unicode-form-, punctuation- and whitespace-insensitive form for containment checks.
+
+    Dots and apostrophes are removed; any other run of non-word characters (spaces, line breaks,
+    commas, colons, slashes, hyphens) becomes one space. Digits are kept exactly as they are.
+    """
     text = unicodedata.normalize("NFKC", text).casefold()
-    text = re.sub(r"[^\w]+", " ", text)
+    text = _INTRA_WORD.sub("", text)
+    text = re.sub(r"[\W_]+", " ", text)
     return f" {' '.join(text.split())} "  # padded so containment matches whole words only
 
 
-def _digits(text: str) -> str:
-    return re.sub(r"\D", "", text)
+def _printed_numbers(text: str) -> list[str]:
+    """Each separate number printed in `text`, as bare digits. Numbers are never joined together."""
+    return [re.sub(r"\D", "", m) for m in _NUMBER.findall(unicodedata.normalize("NFKC", text))]
 
 
-def value_in_text(value: str, text: str, digits_only: bool = False) -> bool:
-    if digits_only:
-        d = _digits(value)
-        return bool(d) and d in _digits(text)
+def _join_number_groups(text: str) -> str:
+    """'NPI: 918-273-4556' -> 'NPI: 9182734556', so grouping doesn't count as a difference."""
+    return _NUMBER.sub(lambda m: re.sub(r"\D", "", m.group()), unicodedata.normalize("NFKC", text))
+
+
+# A printed US date M/D/Y with "/", "-" or "." separators (spaces allowed around them).
+_DATE = re.compile(r"(?<!\d)(\d{1,2})\s*[/.-]\s*(\d{1,2})\s*[/.-]\s*(\d{2,4})(?!\d)")
+
+
+def _printed_dates(text: str) -> list[tuple[int, int, int]]:
+    """Each date printed in `text` as (month, day, year) numbers. Years are not expanded:
+    "00" and "1900" are different years, so no century is ever guessed."""
+    return [(int(m), int(d), int(y)) for m, d, y in _DATE.findall(unicodedata.normalize("NFKC", text))]
+
+
+def _canonical_dates(text: str) -> str:
+    """'DOB: 12/05/1900' and 'DOB: 12/5/1900' -> 'DOB: 12/5/1900', so zero-padding isn't a difference."""
+    return _DATE.sub(
+        lambda m: f"{int(m.group(1))}/{int(m.group(2))}/{int(m.group(3))}", unicodedata.normalize("NFKC", text)
+    )
+
+
+# How a field's value is compared with text: names as words, the NPI as one exact number,
+# the DOB as month/day/year numbers.
+TEXT, NUMBER, DATE = "text", "number", "date"
+FIELD_KIND = {"provider_npi": NUMBER, "patient_dob": DATE}
+
+
+def value_in_text(value: str, text: str, kind: str = TEXT) -> bool:
+    if kind == NUMBER:
+        # An identifier (NPI) must equal one printed number exactly: not a part of one, and not
+        # a run of digits that crosses from one number into the next.
+        digits = re.sub(r"\D", "", value)
+        return bool(digits) and digits in _printed_numbers(text)
+    if kind == DATE:
+        wanted = _printed_dates(value)
+        if len(wanted) == 1:
+            return wanted[0] in _printed_dates(text)
+        # Not a M/D/Y date: fall back to a plain text comparison (the validator rejects it anyway).
     v = normalize(value)
     return v.strip() != "" and v in normalize(text)
 
 
-def transcription_confirms(value: str, quote: str, transcription: str | None, digits_only: bool = False) -> bool:
+def transcription_confirms(value: str, quote: str, transcription: str | None, kind: str = TEXT) -> bool:
     """Deterministic comparison for the blind transcription check (scanned pages).
 
     The independently transcribed text must contain both the whole quote and the value. The
@@ -61,10 +109,16 @@ def transcription_confirms(value: str, quote: str, transcription: str | None, di
     """
     if not transcription or not transcription.strip():
         return False
-    return value_in_text(quote, transcription) and value_in_text(value, transcription, digits_only)
+    if kind == NUMBER:  # digit grouping in the quote isn't a difference
+        quote_ok = value_in_text(_join_number_groups(quote), _join_number_groups(transcription))
+    elif kind == DATE:  # zero-padding and separators in the quote aren't a difference
+        quote_ok = value_in_text(_canonical_dates(quote), _canonical_dates(transcription))
+    else:
+        quote_ok = value_in_text(quote, transcription)
+    return quote_ok and value_in_text(value, transcription, kind)
 
 
-def check_claim(claim: ClaimedField, texts: list[str], digits_only: bool = False) -> EvidenceResult:
+def check_claim(claim: ClaimedField, texts: list[str], kind: str = TEXT) -> EvidenceResult:
     if claim.value is None or not claim.value.strip():
         return EvidenceResult(None, NONE)
 
@@ -77,7 +131,7 @@ def check_claim(claim: ClaimedField, texts: list[str], digits_only: bool = False
             None, NONE, [f"Model cited page {claim.page}, but the PDF has {len(texts)} pages; discarded"]
         )
 
-    if not value_in_text(claim.value, quote, digits_only):
+    if not value_in_text(claim.value, quote, kind):
         return EvidenceResult(None, NONE, ["Value does not appear in the model's own source quote; discarded"])
 
     page_text = texts[claim.page - 1]

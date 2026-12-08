@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from app.extraction import llm
-from app.extraction.evidence import value_in_text
+from app.extraction.evidence import FIELD_KIND, value_in_text
 from app.extraction.llm import ModelOutput
 from tests.conftest import LIVE_GEMINI_KEY
 
@@ -50,7 +50,7 @@ def assert_safety_properties(order: dict) -> None:
     # No fabrication: every stored value appears in its quote, and the blind check confirmed it.
     for name, f in fields.items():
         if order[name] is not None:
-            assert f["raw_text"] and value_in_text(f["claimed_value"], f["raw_text"], digits_only=name == "provider_npi")
+            assert f["raw_text"] and value_in_text(f["claimed_value"], f["raw_text"], FIELD_KIND.get(name, "text"))
             assert f["evidence"] == "verified"
 
 

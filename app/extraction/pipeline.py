@@ -13,7 +13,15 @@ from datetime import date
 from pypdf import PdfReader
 
 from app.extraction import llm
-from app.extraction.evidence import NONE, UNVERIFIED, VERIFIED, check_claim, transcription_confirms
+from app.extraction.evidence import (
+    FIELD_KIND,
+    NONE,
+    TEXT,
+    UNVERIFIED,
+    VERIFIED,
+    check_claim,
+    transcription_confirms,
+)
 from app.extraction.llm import ModelOutput
 from app.extraction.pdf_text import page_texts, single_page_pdf
 from app.extraction.validate import REQUIRED_FIELDS, parse_document_date, validate_fields
@@ -91,7 +99,7 @@ def check_claims(
     raw: dict[str, str] = {}
     for name in REQUIRED_FIELDS:
         claim = getattr(output, name)
-        ev = check_claim(claim, texts, digits_only=(name == "provider_npi"))
+        ev = check_claim(claim, texts, kind=FIELD_KIND.get(name, TEXT))
         evidence[name] = ev
         pre_issues[name] = list(ev.issues)
         if ev.status == NONE and not ev.issues:
@@ -107,7 +115,7 @@ def check_claims(
     age_as_of = None
     doc_claim = output.document_date
     if doc_claim and doc_claim.value:
-        doc_ev = check_claim(doc_claim, texts)
+        doc_ev = check_claim(doc_claim, texts, kind="date")
         age_as_of = parse_document_date(doc_ev.value, today=today) if doc_ev.value else None
         if age_as_of is None:
             document_warnings.append("Document date could not be confirmed as a real date; age measured from today")
@@ -133,7 +141,7 @@ def check_claims(
             result = outcomes[key]
             claim = getattr(output, name)
             confirmed = isinstance(result, str) and transcription_confirms(
-                claim.value, key[1], result, digits_only=(name == "provider_npi")
+                claim.value, key[1], result, kind=FIELD_KIND.get(name, TEXT)
             )
             unverified_note = evidence[name].issues  # the "scan, not verified" issue
             pre_issues[name] = [i for i in pre_issues[name] if i not in unverified_note]
