@@ -230,6 +230,14 @@ itself (bad model name, bad key), the test fails.
     - a one-letter misspelling of the patient's name.
   - Orders marked `needs_review` still need a human.
 
+## Known limitations
+
+- **Uploads are synchronous.** `POST /orders/upload` holds the request open while Gemini runs: one
+  extraction call, plus the check calls for a scanned fax. In testing that took **20–80 seconds**; each
+  call is capped at 60 s. A production service would accept the file, return `202 Accepted` with an
+  order ID right away, run extraction in a background job queue, and let clients poll the order or
+  receive a webhook. This MVP skips that to keep local setup to one process with no queue.
+
 ## Data privacy note
 
 The Gemini free tier allows Google to use prompts to improve its products. That's acceptable for the
