@@ -14,17 +14,22 @@ from pypdf import PdfReader
 
 from app.extraction import llm
 from app.extraction.evidence import (
-    FIELD_KIND,
     NONE,
-    TEXT,
     UNVERIFIED,
     VERIFIED,
     check_claim,
+    field_kind,
     transcription_confirms,
 )
 from app.extraction.llm import ModelOutput
 from app.extraction.pdf_text import page_texts, single_page_pdf
-from app.extraction.validate import REQUIRED_FIELDS, parse_document_date, validate_fields
+from app.extraction.validate import (
+    REQUIRED_FIELDS,
+    is_placeholder_name,
+    is_placeholder_name_part,
+    parse_document_date,
+    validate_fields,
+)
 
 # (page_number, quote) -> transcription of what is printed there, or None.
 Verifier = Callable[[int, str], str | None]
@@ -99,7 +104,7 @@ def check_claims(
     raw: dict[str, str] = {}
     for name in REQUIRED_FIELDS:
         claim = getattr(output, name)
-        ev = check_claim(claim, texts, kind=FIELD_KIND.get(name, TEXT))
+        ev = check_claim(claim, texts, field=name)
         evidence[name] = ev
         pre_issues[name] = list(ev.issues)
         if ev.status == NONE and not ev.issues:
@@ -115,13 +120,28 @@ def check_claims(
     age_as_of = None
     doc_claim = output.document_date
     if doc_claim and doc_claim.value:
-        doc_ev = check_claim(doc_claim, texts, kind="date")
+        doc_ev = check_claim(doc_claim, texts, field="document_date")
         age_as_of = parse_document_date(doc_ev.value, today=today) if doc_ev.value else None
         if age_as_of is None:
             document_warnings.append("Document date could not be confirmed as a real date; age measured from today")
 
     results, credentials = validate_fields(raw, age_as_of=age_as_of)
     values = {name: (results[name].value if name in results else None) for name in REQUIRED_FIELDS}
+
+    # Template names printed on blank forms ("John Doe", "First Name") are not a real person.
+    placeholder = "Looks like a template placeholder name, not a real person; discarded"
+    first, last = values["patient_first_name"], values["patient_last_name"]
+    if first and last and is_placeholder_name(f"{first} {last}"):
+        for name in ("patient_first_name", "patient_last_name"):
+            values[name] = None
+            pre_issues[name].append(placeholder)
+    for name in ("patient_first_name", "patient_last_name"):
+        if values[name] and is_placeholder_name_part(values[name]):
+            values[name] = None
+            pre_issues[name].append(placeholder)
+    if values["provider_name"] and is_placeholder_name(values["provider_name"]):
+        values["provider_name"] = None
+        pre_issues["provider_name"].append(placeholder)
     evidence_status = {name: (evidence[name].status if values[name] is not None else NONE) for name in REQUIRED_FIELDS}
 
     # A scanned value the validators already rejected is null; its "not verified" note would mislead.
@@ -141,7 +161,7 @@ def check_claims(
             result = outcomes[key]
             claim = getattr(output, name)
             confirmed = isinstance(result, str) and transcription_confirms(
-                claim.value, key[1], result, kind=FIELD_KIND.get(name, TEXT)
+                claim.value, key[1], result, kind=field_kind(name)
             )
             unverified_note = evidence[name].issues  # the "scan, not verified" issue
             pre_issues[name] = [i for i in pre_issues[name] if i not in unverified_note]

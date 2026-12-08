@@ -221,6 +221,31 @@ def validate_provider_name(raw: str | None) -> tuple[FieldResult, str | None]:
     return FieldResult(value=name), creds
 
 
+# Template / example names printed on blank forms. Extraction only: a human typing one of these
+# into the API may mean a real person, so manual entry doesn't use this list.
+_PLACEHOLDER_FULL_NAMES = {
+    "john doe", "jane doe", "baby doe", "richard roe", "jane roe", "john q public", "test patient",
+    "sample patient", "patient name", "first last", "firstname lastname", "first name last name",
+    "test test", "doctor name", "physician name", "prescriber name",
+}
+_PLACEHOLDER_NAME_PARTS = {
+    "first", "last", "first name", "last name", "firstname", "lastname", "name", "patient", "test",
+    "sample", "xxx", "xxxx",
+}
+
+
+def _name_key(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", "", text.casefold()).split())
+
+
+def is_placeholder_name(full_name: str) -> bool:
+    return _name_key(full_name) in _PLACEHOLDER_FULL_NAMES
+
+
+def is_placeholder_name_part(part: str) -> bool:
+    return _name_key(part) in _PLACEHOLDER_NAME_PARTS
+
+
 # ---------------- Whole order ----------------
 
 REQUIRED_FIELDS = ("patient_first_name", "patient_last_name", "patient_dob", "provider_name", "provider_npi")

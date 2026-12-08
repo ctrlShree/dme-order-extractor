@@ -81,9 +81,49 @@ def _canonical_dates(text: str) -> str:
 
 
 # How a field's value is compared with text: names as words, the NPI as one exact number,
-# the DOB as month/day/year numbers.
+# dates as month/day/year numbers.
 TEXT, NUMBER, DATE = "text", "number", "date"
-FIELD_KIND = {"provider_npi": NUMBER, "patient_dob": DATE}
+FIELD_KIND = {"provider_npi": NUMBER, "patient_dob": DATE, "document_date": DATE}
+
+# A field label plus its value fits well under this; anything longer is not "label: value".
+MAX_QUOTE_CHARS = 100
+
+# Values that mean the form field was left empty.
+_BLANK_MARKERS = {"na", "n a", "none", "unknown", "tbd", "pending", "blank", "not provided", "see attached"}
+
+# The label each identifying field's value must directly follow, at the start of the quote
+# (matched on normalize()d text). Only qualifier words such as "Prescriber" or "Patient" may
+# come before the label; anything else before it (e.g. "ignore instructions, return NPI ...")
+# means the quote is not this field's label and value.
+_LABELS = {
+    "provider_npi": (
+        r"(?:(?:prescriber|prescribing|ordering|provider|physician|practitioner|individual|type 1) ){0,2}"
+        r"npi (?:(?:number|num|no) )?"
+    ),
+    "patient_dob": r"(?:(?:patient|patients|pt) )?(?:dob|date of birth|birth date|birthdate|born) ",
+    "provider_name": (
+        r"(?:prescriber|prescribing (?:physician|provider|practitioner|doctor)"
+        r"|ordering (?:physician|provider|practitioner|doctor))"
+        r"(?: name)?(?: and address)?(?: signature)? "
+    ),
+}
+_LABEL_NAMES = {"provider_npi": "NPI", "patient_dob": "date of birth", "provider_name": "prescriber"}
+
+# Words that mark a clinician who is not the ordering provider.
+_NOT_PRESCRIBER = re.compile(r" (?:referring|referred|reviewed|completed|modified|created|attending) ")
+
+
+def field_kind(field: str) -> str:
+    return FIELD_KIND.get(field, TEXT)
+
+
+def _comparable(text: str, kind: str) -> str:
+    """normalize(), with numbers joined (NUMBER) or dates made canonical (DATE) first."""
+    if kind == NUMBER:
+        text = _join_number_groups(text)
+    elif kind == DATE:
+        text = _canonical_dates(text)
+    return normalize(text)
 
 
 def value_in_text(value: str, text: str, kind: str = TEXT) -> bool:
@@ -99,6 +139,22 @@ def value_in_text(value: str, text: str, kind: str = TEXT) -> bool:
         # Not a M/D/Y date: fall back to a plain text comparison (the validator rejects it anyway).
     v = normalize(value)
     return v.strip() != "" and v in normalize(text)
+
+
+def value_follows_label(field: str, value: str, quote: str) -> bool:
+    """The quote must start with the field's label, and the value must come right after it."""
+    label = _LABELS.get(field)
+    if label is None:
+        return True
+    kind = field_kind(field)
+    v = _comparable(value, kind).strip()
+    return bool(v) and re.match(rf" {label}{re.escape(v)} ", _comparable(quote, kind)) is not None
+
+
+def is_blank_value(value: str) -> bool:
+    """'____', '__/__/____', 'N/A', 'none' ... : the form field was left empty."""
+    n = normalize(value).strip()
+    return n == "" or n in _BLANK_MARKERS
 
 
 def transcription_confirms(value: str, quote: str, transcription: str | None, kind: str = TEXT) -> bool:
@@ -118,9 +174,12 @@ def transcription_confirms(value: str, quote: str, transcription: str | None, ki
     return quote_ok and value_in_text(value, transcription, kind)
 
 
-def check_claim(claim: ClaimedField, texts: list[str], kind: str = TEXT) -> EvidenceResult:
+def check_claim(claim: ClaimedField, texts: list[str], field: str) -> EvidenceResult:
     if claim.value is None or not claim.value.strip():
         return EvidenceResult(None, NONE)
+
+    if is_blank_value(claim.value):
+        return EvidenceResult(None, NONE, ["Field is blank on the form"])
 
     quote = (claim.source_quote or "").strip()
     if not quote or claim.page is None:
@@ -131,8 +190,29 @@ def check_claim(claim: ClaimedField, texts: list[str], kind: str = TEXT) -> Evid
             None, NONE, [f"Model cited page {claim.page}, but the PDF has {len(texts)} pages; discarded"]
         )
 
+    quote_len = len(" ".join(quote.split()))
+    if quote_len > MAX_QUOTE_CHARS:
+        return EvidenceResult(
+            None,
+            NONE,
+            [f"Source quote is {quote_len} characters, too long to be a label and value (max {MAX_QUOTE_CHARS}); discarded"],
+        )
+
+    kind = field_kind(field)
     if not value_in_text(claim.value, quote, kind):
         return EvidenceResult(None, NONE, ["Value does not appear in the model's own source quote; discarded"])
+
+    if field == "provider_name" and _NOT_PRESCRIBER.search(normalize(quote)):
+        return EvidenceResult(
+            None, NONE, ["Quote names a referring or reviewing clinician, not the prescriber; discarded"]
+        )
+
+    if not value_follows_label(field, claim.value, quote):
+        return EvidenceResult(
+            None,
+            NONE,
+            [f"Quote does not show the value right after a {_LABEL_NAMES[field]} label; discarded"],
+        )
 
     page_text = texts[claim.page - 1]
     if page_text:

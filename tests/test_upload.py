@@ -21,7 +21,7 @@ ORDER_LINES = [
     "Standard Written Order",
     "Patient: Ada Lovelace",
     "DOB: 12/10/1955",
-    "Prescriber: Jane Doe MD",
+    "Prescriber: Grace Hopper MD",
     "NPI: 1234567893",
 ]
 
@@ -39,7 +39,7 @@ def good_output(**overrides) -> ModelOutput:
         "patient_first_name": claim("Ada", "Ada Lovelace"),
         "patient_last_name": claim("Lovelace", "Ada Lovelace"),
         "patient_dob": claim("12/10/1955", "DOB: 12/10/1955"),
-        "provider_name": claim("Jane Doe MD", "Prescriber: Jane Doe MD"),
+        "provider_name": claim("Grace Hopper MD", "Prescriber: Grace Hopper MD"),
         "provider_npi": claim("1234567893", "NPI: 1234567893"),
     }
     fields.update(overrides)
@@ -129,7 +129,7 @@ def test_verified_extraction_creates_complete_order(client, auth_headers, fake_m
     o = r.json()
     assert o["status"] == "complete"
     assert o["patient_dob"] == "1955-12-10"
-    assert o["provider_name"] == "Jane Doe" and o["provider_credentials"] == "MD"
+    assert o["provider_name"] == "Grace Hopper" and o["provider_credentials"] == "MD"
     assert o["source_filename"] == "order 1.pdf"
     assert o["source_sha256"] == hashlib.sha256(data).hexdigest()
     assert o["extraction"]["page_count"] == 2
@@ -373,7 +373,7 @@ def test_human_can_fill_fields_after_failed_check(client, auth_headers, fake_mod
     confirm = {
         "patient_last_name": "Lovelace",
         "patient_dob": "12/10/1955",
-        "provider_name": "Jane Doe MD",
+        "provider_name": "Grace Hopper MD",
         "provider_npi": "1234567893",
     }
     r = client.patch(f"/orders/{o['id']}", json=confirm, headers=auth_headers)
@@ -388,7 +388,7 @@ def test_document_date_sets_age_reference(client, auth_headers, fake_model):
         patient_dob=claim("12/05/1900", "DOB: 12/05/1900"),
         document_date=claim("02/24/24", "Visit Date: 02/24/24", page=2),
     )
-    pdf = text_pdf([["Patient: Ada Lovelace", "DOB: 12/05/1900", "Prescriber: Jane Doe MD", "NPI: 1234567893"],
+    pdf = text_pdf([["Patient: Ada Lovelace", "DOB: 12/05/1900", "Prescriber: Grace Hopper MD", "NPI: 1234567893"],
                     ["Visit Date: 02/24/24"]])
     o = upload(client, auth_headers, pdf).json()
     assert o["status"] == "complete"  # an age warning doesn't block

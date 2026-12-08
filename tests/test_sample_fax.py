@@ -1,6 +1,7 @@
 """Regression test for the provided sample fax and its known traps (see CLAUDE.md).
 
-The mocked test replays a real Gemini answer captured on 2026-12-08, so it checks our handling of
+The mocked test replays a real Gemini answer captured on 2026-12-08 (re-captured after quotes had
+to include their field labels), so it checks our handling of
 a realistic model response. The live test sends the PDF to Gemini and checks the same safety
 properties, without depending on exact wording.
 """
@@ -79,7 +80,11 @@ def test_sample_fax_regression_mocked(client, auth_headers, monkeypatch):
     assert order["source_filename"] == SAMPLE_FAX.name
 
     # The invalid NPI is never sent for checking; the shared "Marie Curie" quote is checked once.
-    assert sorted(checked) == ["12/05/1900", "Arjun Raj D.P.M", "Marie Curie"]
+    assert sorted(checked) == [
+        "Patient Date of Birth\n12/05/1900",
+        "Patient Name: Marie Curie",
+        "Prescriber Name and Address\nArjun Raj D.P.M",
+    ]
 
     fields = order["extraction"]["fields"]
     npi = fields["provider_npi"]

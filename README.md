@@ -151,6 +151,17 @@ How it behaves:
   - the page doesn't exist,
   - the value isn't inside its own quote, or
   - on digital PDFs, the quote isn't in that page's text.
+- **A value must sit right after its own label.** For the NPI, DOB and prescriber, the quote must start
+  with that field's label, with the value directly after it (e.g. `Prescriber NPI: …`,
+  `Patient Date of Birth` then the date). This stops these from being stored, even though they are
+  real text on the page:
+  - a phone or fax number taken as the NPI,
+  - a visit, signature or fax-header date taken as the DOB,
+  - a referring or reviewing physician taken as the prescriber,
+  - a value from text that tries to give the model instructions.
+
+  Quotes over 100 characters are rejected.
+- **Blank and template fields are null:** `____`, `N/A`, and example names such as "John Doe".
 - **Scanned faxes** have no text layer to check quotes against, so each value gets a second, blind check.
   - The checker gets only that one page and the quote. It doesn't see the value, the field name or
     anything else from the first answer.
@@ -220,6 +231,13 @@ itself (bad model name, bad key), the test fails.
   This uses the PDF's text layer when there is one, and the blind transcription check on scans.
   Anything that fails is stored as null with the reason. A wrong value means a denied claim or a
   delayed patient, so an empty, flagged field is the safer failure.
+- **Being printed on the page isn't enough; it must be printed in the right place.** Requiring each
+  identifying value to follow its own label means a correct value printed without a recognisable
+  label (e.g. an NPI in an unlabeled box, or a prescriber line labeled only "Physician") is stored as
+  null and needs a human. That is the safe direction: a missing field is caught at review, while a
+  phone number stored as an NPI would only be caught when the claim is denied.
+- **Template names are rejected for uploads only.** "John Doe" on a faxed form is almost always an
+  example. A person typing it into the API may mean a real patient, so manual entry accepts it.
 - **The scanned-page check is not fully independent.** Both the extraction and the check use the same
   Gemini model, so the same model could misread the same smudge the same way twice. The check catches
   fabricated values, values that don't match their quote, and quotes that aren't on the page. It
