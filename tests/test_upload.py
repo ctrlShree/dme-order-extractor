@@ -415,3 +415,56 @@ def test_without_checker_scanned_values_stay_unverified_and_block_complete():
     outcome = check_claims(good_output(), texts=[""])
     assert outcome.status == "needs_review"
     assert outcome.report["fields"]["patient_first_name"]["evidence"] == "unverified"
+
+
+# ---------------- One retry after a rate limit (429) ----------------
+
+@pytest.fixture
+def scripted_checker(monkeypatch):
+    """A checker that answers each quote from a script: an exception to raise, or 'echo'."""
+    from app.extraction import pipeline
+
+    monkeypatch.setattr(pipeline, "RATE_LIMIT_RETRY_DELAY_S", 0)
+    calls: dict[str, int] = {}
+    script: list = []
+
+    def checker(page_pdf, quote):
+        n = calls.get(quote, 0)
+        calls[quote] = n + 1
+        step = script[min(n, len(script) - 1)]
+        if isinstance(step, Exception):
+            raise step
+        return quote
+
+    monkeypatch.setattr(llm, "transcribe_quote", checker)
+    return script, calls
+
+
+def test_429_then_success_is_retried_once_and_verified(client, auth_headers, fake_model, scripted_checker):
+    script, calls = scripted_checker
+    script[:] = [llm.RateLimited("Gemini rate limit or quota exceeded (429)"), "echo"]
+    fake_model.output = good_output()
+    o = upload(client, auth_headers, blank_pdf()).json()
+    assert o["status"] == "complete"
+    assert all(f["evidence"] == "verified" for f in o["extraction"]["fields"].values())
+    assert set(calls.values()) == {2}  # each quote: one 429, one retry
+
+
+def test_429_twice_keeps_value_null(client, auth_headers, fake_model, scripted_checker):
+    script, calls = scripted_checker
+    script[:] = [llm.RateLimited("Gemini rate limit or quota exceeded (429)")]
+    fake_model.output = good_output()
+    o = upload(client, auth_headers, blank_pdf()).json()
+    assert o["status"] == "needs_review"
+    for name, f in o["extraction"]["fields"].items():
+        assert o[name] is None
+        assert any("Verification failed" in i and "429" in i for i in f["issues"])
+    assert set(calls.values()) == {2}  # retried once, never more
+
+
+def test_other_errors_are_not_retried(client, auth_headers, fake_model, scripted_checker):
+    script, calls = scripted_checker
+    script[:] = [ExtractionUnavailable("Gemini did not answer within 60s")]
+    fake_model.output = good_output()
+    upload(client, auth_headers, blank_pdf())
+    assert set(calls.values()) == {1}

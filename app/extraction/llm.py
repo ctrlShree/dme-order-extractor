@@ -21,6 +21,10 @@ class ExtractionUnavailable(Exception):
     """The model can't be reached or isn't configured (missing key, rate limit, timeout) -> 503."""
 
 
+class RateLimited(ExtractionUnavailable):
+    """Gemini returned 429 (rate limit or quota)."""
+
+
 class ExtractionMalformed(Exception):
     """The model answered, but not in the required schema -> 502. Never repaired."""
 
@@ -151,7 +155,7 @@ def _generate(contents: list, response_model: type[BaseModel]) -> str | None:
         )
     except genai_errors.ClientError as exc:
         if exc.code == 429:
-            raise ExtractionUnavailable("Gemini rate limit or quota exceeded (429); try again later") from None
+            raise RateLimited("Gemini rate limit or quota exceeded (429); try again later") from None
         # Bad key, unknown model, request rejected: configuration problems, not the document's fault.
         raise ExtractionUnavailable(f"Gemini rejected the request ({exc.code} {exc.status})") from None
     except genai_errors.ServerError as exc:

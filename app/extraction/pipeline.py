@@ -5,6 +5,7 @@ validators as manual entry, and, on scanned pages, the blind transcription check
 Anything else is stored as null with the reason in the report.
 """
 
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ from app.extraction.validate import (
 Verifier = Callable[[int, str], str | None]
 
 MAX_PARALLEL_CHECKS = 4
+RATE_LIMIT_RETRY_DELAY_S = 5
 
 
 @dataclass
@@ -60,11 +62,20 @@ def verify_scanned(checks: dict[tuple[int, str], None], verifier: Verifier) -> d
     """Run the blind check once per distinct (page, quote). Each result is a transcription or the
     exception raised; nothing raised here escapes (a failed check must null the value, not 503)."""
 
-    def run(key):
+    def attempt(key):
         try:
             return verifier(*key)
         except Exception as exc:  # noqa: BLE001  any failure is a failed check
             return exc
+
+    def run(key):
+        result = attempt(key)
+        if isinstance(result, llm.RateLimited):
+            # The free tier's per-minute limit is easy to hit with parallel checks: retry once.
+            # A second 429 stays a failed check (value null).
+            time.sleep(RATE_LIMIT_RETRY_DELAY_S)
+            result = attempt(key)
+        return result
 
     keys = list(checks)
     if not keys:
