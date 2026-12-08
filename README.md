@@ -267,6 +267,9 @@ itself (bad model name, bad key), the test fails.
   them in with `PATCH`.
 - **Free-tier rate limits.** A burst of uploads can hit Gemini's per-minute limit. An extraction that's
   rate-limited returns 503. A check that's rate-limited twice leaves that field null.
+- **Only 429s are retried.** On a slow Gemini day, 504s and timeouts make the scan check fail closed,
+  so a scanned upload can come back with every field null and `needs_review`. A production version
+  would retry 5xx errors with backoff, or keep the value as unverified for human review.
 - **SQLite with no migrations.** Fine for a single local process. Swapping `DATABASE_URL` to Postgres
   is a one-line change, but schema changes need the DB file deleted.
 
