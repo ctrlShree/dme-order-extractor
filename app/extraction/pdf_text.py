@@ -16,6 +16,17 @@ class NotAPdf(InvalidPdf):
     """Not a PDF at all -> 415."""
 
 
+def page_texts(reader: PdfReader) -> list[str]:
+    """Text layer of each page ("" for scanned/image-only pages). Never logged: may contain PHI."""
+    texts = []
+    for page in reader.pages:
+        try:
+            texts.append((page.extract_text() or "").strip())
+        except Exception:  # a broken text layer is treated as no text layer, never as evidence
+            texts.append("")
+    return texts
+
+
 def open_pdf(data: bytes) -> PdfReader:
     """Confirm the bytes are a readable, unencrypted PDF with at least one page."""
     if not data.startswith(PDF_MAGIC):

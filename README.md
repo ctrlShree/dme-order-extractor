@@ -3,8 +3,7 @@
 A REST API for a durable medical equipment supplier. It takes faxed order PDFs, extracts the
 patient and ordering-provider fields, validates them, and stores them as `Order` records.
 
-> Status: work in progress. Registration/login, order CRUD and the upload endpoint work. The Gemini
-> extraction call is added in the next commit; until then, uploads return 503.
+> Status: work in progress. Registration/login, order CRUD and PDF upload with Gemini extraction work.
 
 ## Prerequisites
 
@@ -33,8 +32,9 @@ Then edit `.env`:
 - `JWT_SECRET` (required): a random string of at least 32 characters. Generate one with
   `python -c "import secrets; print(secrets.token_urlsafe(48))"`. The app refuses to start if it's missing,
   too short, or still the `.env.example` placeholder.
-- `GEMINI_API_KEY` and `GEMINI_MODEL` (optional, for upload). Model names change often, so check AI Studio
-  for a current one.
+- `GEMINI_API_KEY` and `GEMINI_MODEL` (optional, for upload). The example uses `gemini-3.5-flash`, which
+  worked on 2026-12-08. Model names change often: if uploads return 503 saying the model was rejected,
+  pick a current "flash" model in AI Studio.
 
 ## Run
 
@@ -145,6 +145,19 @@ How it behaves:
   `needs_review`.
 - **No order is created** when the extraction service is unavailable (missing key, rate limit, timeout:
   **503**) or returns malformed output (**502**).
+- **Every value must trace back to the document.** The model must quote the text it read and give its page.
+  A value is discarded (stored as null) if:
+  - it has no quote or page,
+  - the page doesn't exist,
+  - the value isn't inside its own quote, or
+  - on digital PDFs, the quote isn't in that page's text.
+- **Scanned faxes** have no text layer to check quotes against, so their values are kept but marked
+  `"evidence": "unverified"`, and the order stays `needs_review`. To confirm a value, `PATCH` the field;
+  sending the same value counts as confirming it.
+- **If pages disagree** on a field (e.g. two different DOBs), it is stored as null with the conflict
+  noted. The service never picks one.
+
+A typical upload takes 15–30 seconds.
 
 **macOS / Linux (bash)**
 ```bash

@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import logging
 from pathlib import PurePath
@@ -10,9 +11,9 @@ from app.auth import get_current_user
 from app.config import get_settings
 from app.db import get_db
 from app.extraction.llm import ExtractionMalformed, ExtractionUnavailable
-from app.extraction.pdf_text import InvalidPdf, NotAPdf, open_pdf
-from app.extraction.pipeline import extract_order
-from app.extraction.validate import REQUIRED_FIELDS, FieldResult, derive_status, validate_fields
+from app.extraction.pdf_text import InvalidPdf, NotAPdf, open_pdf, page_texts
+from app.extraction.pipeline import extract_order, status_from_report
+from app.extraction.validate import REQUIRED_FIELDS, validate_fields
 from app.models import Order, User
 from app.schemas import OrderCreate, OrderList, OrderOut, OrderUpdate
 
@@ -33,10 +34,20 @@ def get_owned_order(order_id: int, user: User, db: Session) -> Order:
 
 
 def recompute_status(order: Order) -> None:
-    # Stored values have all passed validation, so a non-null value counts as valid.
-    order.status = derive_status(
-        {f: FieldResult(getattr(order, f)) for f in REQUIRED_FIELDS if getattr(order, f) is not None}
-    )
+    """Stored values have all passed validation. For uploaded orders, a field whose extraction
+    had a blocking issue (e.g. unverified scan evidence) still blocks until a human sets it."""
+    values = {f: getattr(order, f) for f in REQUIRED_FIELDS}
+    order.status = status_from_report(values, (order.extraction or {}).get("fields", {}))
+
+
+def mark_resolved_by_user(order: Order, keys) -> None:
+    if not order.extraction:
+        return
+    extraction = copy.deepcopy(order.extraction)  # reassign so SQLAlchemy sees the JSON change
+    for key in keys:
+        if key in extraction.get("fields", {}):
+            extraction["fields"][key]["resolved_by_user"] = True
+    order.extraction = extraction
 
 
 def apply_manual_fields(order: Order, data: dict[str, str | None]) -> None:
@@ -44,7 +55,8 @@ def apply_manual_fields(order: Order, data: dict[str, str | None]) -> None:
 
     Unlike extraction, invalid manual input is rejected rather than stored as null: the person
     is right there to fix it, and silently dropping what they typed would lose data.
-    Sending null clears a field.
+    Sending null clears a field. Sending a value (even the extracted one, to confirm it) marks that
+    field's extraction issues as resolved by the user.
     """
     to_validate = {k: v for k, v in data.items() if v is not None}
     results, credentials = validate_fields(to_validate)
@@ -58,6 +70,7 @@ def apply_manual_fields(order: Order, data: dict[str, str | None]) -> None:
         setattr(order, key, results[key].value if key in results else None)
     if "provider_name" in data:
         order.provider_credentials = credentials
+    mark_resolved_by_user(order, [k for k, v in data.items() if v is not None])
     recompute_status(order)
 
 
@@ -105,7 +118,7 @@ async def upload_order(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
 
     try:
-        outcome = extract_order(data)
+        outcome = extract_order(data, page_texts(reader))
     except ExtractionUnavailable as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"Extraction unavailable: {exc}")
     except ExtractionMalformed as exc:

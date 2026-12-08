@@ -1,24 +1,33 @@
 import hashlib
-import io
 from pathlib import Path
 
 import pytest
-from pypdf import PdfWriter
 
 from app.extraction import llm
-from app.extraction.llm import ClaimedField, ExtractionMalformed, ExtractionUnavailable, ModelOutput
+from app.extraction.llm import (
+    ClaimedConflict,
+    ClaimedField,
+    ExtractionMalformed,
+    ExtractionUnavailable,
+    ModelOutput,
+)
 from tests.conftest import register_and_login
+from tests.pdf_helpers import blank_pdf, text_pdf
 
 FIXTURE = Path(__file__).parent / "fixtures" / "DME_Patient_Demo_Document_CPAP_fax.pdf"
 
+# A digital (text-layer) order whose text contains every quote in good_output().
+ORDER_LINES = [
+    "Standard Written Order",
+    "Patient: Ada Lovelace",
+    "DOB: 12/10/1955",
+    "Prescriber: Jane Doe MD",
+    "NPI: 1234567893",
+]
 
-def blank_pdf(pages: int = 1) -> bytes:
-    writer = PdfWriter()
-    for _ in range(pages):
-        writer.add_blank_page(width=612, height=792)
-    buf = io.BytesIO()
-    writer.write(buf)
-    return buf.getvalue()
+
+def text_order(extra_pages: int = 0) -> bytes:
+    return text_pdf([ORDER_LINES] + [["Clinical Summary", "Visit Date: 02/24/24"]] * extra_pages)
 
 
 def claim(value, quote=None, page=1, reason=None):
@@ -29,8 +38,8 @@ def good_output(**overrides) -> ModelOutput:
     fields = {
         "patient_first_name": claim("Ada", "Ada Lovelace"),
         "patient_last_name": claim("Lovelace", "Ada Lovelace"),
-        "patient_dob": claim("12/10/1955"),
-        "provider_name": claim("Jane Doe MD"),
+        "patient_dob": claim("12/10/1955", "DOB: 12/10/1955"),
+        "provider_name": claim("Jane Doe MD", "Prescriber: Jane Doe MD"),
         "provider_npi": claim("1234567893", "NPI: 1234567893"),
     }
     fields.update(overrides)
@@ -102,17 +111,19 @@ def test_model_failure_returns_error_and_saves_nothing(client, auth_headers, fak
     assert client.get("/orders", headers=auth_headers).json()["total"] == 0
 
 
-def test_stub_extractor_returns_503(client, auth_headers):
-    r = upload(client, auth_headers, blank_pdf())
+def test_missing_api_key_returns_503(client, auth_headers):
+    # The real extractor runs here (not faked); conftest blanks GEMINI_API_KEY.
+    r = upload(client, auth_headers, text_order())
     assert r.status_code == 503
-    assert "Extraction unavailable" in r.json()["detail"]
+    assert "GEMINI_API_KEY is not set" in r.json()["detail"]
+    assert client.get("/orders", headers=auth_headers).json()["total"] == 0
 
 
-# ---------------- Successful extraction ----------------
+# ---------------- Successful extraction (digital PDF, text layer) ----------------
 
-def test_valid_extraction_creates_complete_order(client, auth_headers, fake_model):
+def test_verified_extraction_creates_complete_order(client, auth_headers, fake_model):
     fake_model.output = good_output()
-    data = blank_pdf(2)
+    data = text_order(extra_pages=1)
     r = upload(client, auth_headers, data, filename="C:\\scans\\order 1.pdf")
     assert r.status_code == 201
     o = r.json()
@@ -122,24 +133,23 @@ def test_valid_extraction_creates_complete_order(client, auth_headers, fake_mode
     assert o["source_filename"] == "order 1.pdf"
     assert o["source_sha256"] == hashlib.sha256(data).hexdigest()
     assert o["extraction"]["page_count"] == 2
-    npi = o["extraction"]["fields"]["provider_npi"]
-    assert npi == {
+    assert o["extraction"]["fields"]["provider_npi"] == {
         "value": "1234567893",
         "raw_text": "NPI: 1234567893",
         "claimed_value": "1234567893",
         "page": 1,
         "confidence": None,
+        "evidence": "verified",
         "issues": [],
         "warnings": [],
     }
-    # The uploaded order belongs to the uploader only.
     bob = register_and_login(client, "bob")
     assert client.get(f"/orders/{o['id']}", headers=bob).status_code == 404
 
 
 def test_invalid_npi_is_stored_null_with_raw_value_kept(client, auth_headers, fake_model):
     fake_model.output = good_output(provider_npi=claim("9182734556", "Prescriber NPI: 9182734556"))
-    o = upload(client, auth_headers, blank_pdf()).json()
+    o = upload(client, auth_headers, text_pdf([ORDER_LINES + ["Prescriber NPI: 9182734556"]])).json()
     assert o["provider_npi"] is None
     assert o["status"] == "needs_review"
     f = o["extraction"]["fields"]["provider_npi"]
@@ -148,36 +158,125 @@ def test_invalid_npi_is_stored_null_with_raw_value_kept(client, auth_headers, fa
 
 
 def test_missing_field_is_null_with_model_reason(client, auth_headers, fake_model):
-    fake_model.output = good_output(patient_dob=ClaimedField(value=None, source_quote=None, page=None,
-                                                             reason_if_null="DOB field is blank"))
-    o = upload(client, auth_headers, blank_pdf()).json()
+    fake_model.output = good_output(
+        patient_dob=ClaimedField(value=None, source_quote=None, page=None, reason_if_null="DOB field is blank")
+    )
+    o = upload(client, auth_headers, text_order()).json()
     assert o["patient_dob"] is None and o["status"] == "needs_review"
     assert "DOB field is blank" in o["extraction"]["fields"]["patient_dob"]["issues"][0]
 
 
+# ---------------- No fabrication: every value must trace to the document ----------------
+
 @pytest.mark.parametrize("quote, page", [(None, 1), ("", 1), ("   ", 1), ("Ada Lovelace", None)])
 def test_value_without_evidence_is_discarded(client, auth_headers, fake_model, quote, page):
-    no_evidence = ClaimedField(value="Ada", source_quote=quote, page=page)
-    fake_model.output = good_output(patient_first_name=no_evidence)
-    o = upload(client, auth_headers, blank_pdf()).json()
+    fake_model.output = good_output(patient_first_name=ClaimedField(value="Ada", source_quote=quote, page=page))
+    o = upload(client, auth_headers, text_order()).json()
     assert o["patient_first_name"] is None
     assert o["status"] == "needs_review"
     assert "without a source quote" in o["extraction"]["fields"]["patient_first_name"]["issues"][0]
 
 
+def test_value_not_in_its_own_quote_is_discarded(client, auth_headers, fake_model):
+    fake_model.output = good_output(patient_first_name=claim("Maria", "Patient: Ada Lovelace"))
+    o = upload(client, auth_headers, text_order()).json()
+    assert o["patient_first_name"] is None
+    assert "does not appear in the model's own source quote" in o["extraction"]["fields"]["patient_first_name"]["issues"][0]
+
+
+def test_npi_digits_not_in_quote_are_discarded(client, auth_headers, fake_model):
+    fake_model.output = good_output(provider_npi=claim("1245319599", "NPI: 1234567893"))
+    o = upload(client, auth_headers, text_order()).json()
+    assert o["provider_npi"] is None  # Luhn-valid, but not what the quote says
+
+
+def test_page_out_of_range_is_discarded(client, auth_headers, fake_model):
+    fake_model.output = good_output(patient_dob=claim("12/10/1955", "DOB: 12/10/1955", page=9))
+    o = upload(client, auth_headers, text_order()).json()
+    assert o["patient_dob"] is None
+    assert "page 9, but the PDF has 1 pages" in o["extraction"]["fields"]["patient_dob"]["issues"][0]
+
+
+def test_quote_missing_from_page_text_is_discarded(client, auth_headers, fake_model):
+    # The model "quotes" text that isn't on the page: a fabricated quote.
+    fake_model.output = good_output(patient_last_name=claim("Byron", "Patient: Ada Byron"))
+    o = upload(client, auth_headers, text_order()).json()
+    assert o["patient_last_name"] is None
+    assert "not found in the text of page 1" in o["extraction"]["fields"]["patient_last_name"]["issues"][0]
+
+
+def test_quote_on_wrong_page_is_discarded(client, auth_headers, fake_model):
+    fake_model.output = good_output(provider_npi=claim("1234567893", "NPI: 1234567893", page=2))
+    o = upload(client, auth_headers, text_order(extra_pages=1)).json()
+    assert o["provider_npi"] is None
+
+
+def test_conflicting_pages_null_the_field_instead_of_choosing(client, auth_headers, fake_model):
+    fake_model.output = good_output(
+        conflicts=[ClaimedConflict(field="patient_dob", values=["12/10/1955", "12/01/1955"], pages=[1, 2])]
+    )
+    o = upload(client, auth_headers, text_order(extra_pages=1)).json()
+    assert o["patient_dob"] is None and o["status"] == "needs_review"
+    assert "Pages disagree" in o["extraction"]["fields"]["patient_dob"]["issues"][-1]
+
+
+def test_visit_date_conflict_is_a_document_warning(client, auth_headers, fake_model):
+    fake_model.output = good_output(
+        conflicts=[ClaimedConflict(field="visit_date", values=["02/24/24", "02/12/24"], pages=[2, 2])]
+    )
+    o = upload(client, auth_headers, text_order(extra_pages=1)).json()
+    assert o["status"] == "complete"
+    assert "Visit date differs" in o["extraction"]["document_warnings"][0]
+
+
+# ---------------- Scanned pages: unverified until a human confirms ----------------
+
+def test_scanned_pdf_values_are_kept_but_unverified_and_block_complete(client, auth_headers, fake_model):
+    fake_model.output = good_output()
+    o = upload(client, auth_headers, blank_pdf()).json()
+    assert o["patient_first_name"] == "Ada"  # kept for the reviewer...
+    assert o["status"] == "needs_review"  # ...but never complete on its own
+    f = o["extraction"]["fields"]["patient_first_name"]
+    assert f["evidence"] == "unverified"
+    assert "no text layer" in f["issues"][0]
+
+
+def test_human_confirming_every_unverified_field_completes_order(client, auth_headers, fake_model):
+    fake_model.output = good_output()
+    o = upload(client, auth_headers, blank_pdf()).json()
+
+    r = client.patch(f"/orders/{o['id']}", json={"patient_first_name": "Ada"}, headers=auth_headers)
+    assert r.json()["status"] == "needs_review"  # other fields still unverified
+
+    confirm = {
+        "patient_last_name": "Lovelace",
+        "patient_dob": "12/10/1955",
+        "provider_name": "Jane Doe MD",
+        "provider_npi": "1234567893",
+    }
+    r = client.patch(f"/orders/{o['id']}", json=confirm, headers=auth_headers)
+    assert r.json()["status"] == "complete"
+    assert r.json()["extraction"]["fields"]["provider_npi"]["resolved_by_user"] is True
+
+
+# ---------------- Document date ----------------
+
 def test_document_date_sets_age_reference(client, auth_headers, fake_model):
     fake_model.output = good_output(
-        patient_dob=claim("12/05/1900"), document_date=claim("02/24/24", "Visit Date: 02/24/24", page=2)
+        patient_dob=claim("12/05/1900", "DOB: 12/05/1900"),
+        document_date=claim("02/24/24", "Visit Date: 02/24/24", page=2),
     )
-    o = upload(client, auth_headers, blank_pdf(2)).json()
+    pdf = text_pdf([["Patient: Ada Lovelace", "DOB: 12/05/1900", "Prescriber: Jane Doe MD", "NPI: 1234567893"],
+                    ["Visit Date: 02/24/24"]])
+    o = upload(client, auth_headers, pdf).json()
     assert o["status"] == "complete"  # an age warning doesn't block
     assert "123 on 02/24/2024" in o["extraction"]["fields"]["patient_dob"]["warnings"][0]
 
 
 def test_unreal_document_date_is_ignored_with_warning(client, auth_headers, fake_model):
-    fake_model.output = good_output(document_date=claim("2/30/24"))
-    o = upload(client, auth_headers, blank_pdf()).json()
-    assert "could not be read" in o["extraction"]["document_warnings"][0]
+    fake_model.output = good_output(document_date=claim("2/30/24", "2/30/24"))
+    o = upload(client, auth_headers, text_pdf([ORDER_LINES + ["2/30/24"]])).json()
+    assert "could not be confirmed" in o["extraction"]["document_warnings"][0]
 
 
 def test_sample_fixture_passes_file_checks(client, auth_headers, fake_model):
@@ -185,3 +284,4 @@ def test_sample_fixture_passes_file_checks(client, auth_headers, fake_model):
     r = upload(client, auth_headers, FIXTURE.read_bytes(), filename=FIXTURE.name)
     assert r.status_code == 201
     assert r.json()["extraction"]["page_count"] == 4
+    assert r.json()["status"] == "needs_review"  # scanned fax: nothing verified automatically

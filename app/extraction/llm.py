@@ -1,10 +1,20 @@
 """The model call. Returns the model's *claims* about the document; nothing here is trusted.
 
 The pipeline checks every claim (evidence + validators) before anything is stored.
-Step 5 ships a stub; the Gemini implementation replaces `extract_fields` in step 6.
+Error messages raised from here never include document content or model output (PHI).
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal
+
+import httpx2  # the HTTP library google-genai uses (not httpx); its errors are what we see
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from app.config import get_settings
+
+REQUEST_TIMEOUT_MS = 60_000
 
 
 class ExtractionUnavailable(Exception):
@@ -27,6 +37,21 @@ class ClaimedField(BaseModel):
     confidence: float | None = Field(default=None, ge=0, le=1, description="Model's own estimate; not used to decide")
 
 
+ConflictField = Literal[
+    "patient_first_name", "patient_last_name", "patient_dob", "provider_name", "provider_npi", "visit_date"
+]
+
+
+class ClaimedConflict(BaseModel):
+    """Two or more pages print different values for the same thing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    field: ConflictField
+    values: list[str] = Field(description="Each differing value exactly as printed")
+    pages: list[int] = Field(description="1-based page of each value, same order as values")
+
+
 class ModelOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -37,7 +62,100 @@ class ModelOutput(BaseModel):
     provider_npi: ClaimedField
     # The order's own date (signature or visit date), used only to measure age for a warning.
     document_date: ClaimedField | None = None
+    conflicts: list[ClaimedConflict] = Field(default_factory=list)
+
+
+PROMPT = """\
+You are transcribing a faxed durable medical equipment (DME) order. You are a transcriber, not an
+interpreter: copy what is printed, and never infer, complete, correct or guess.
+
+Return these fields:
+- patient_first_name, patient_last_name: the patient's name as printed.
+- patient_dob: the patient's date of birth, exactly as printed (e.g. "12/05/1900").
+- provider_name: the ORDERING provider, meaning the prescriber who signed this order. Use the field
+  labeled Prescriber or Ordering Physician on the order/prescription page, including any credentials
+  as printed (e.g. "MD", "D.P.M"). NOT a referring physician, NOT the clinician who wrote or reviewed
+  a clinical summary, NOT the supplier, NOT the fax sender.
+- provider_npi: the ordering provider's NPI, exactly as printed. Do not fix or complete it.
+- document_date: the date the prescriber signed the order, exactly as printed; if there is none,
+  the visit date. Never the fax header timestamp.
+
+For every field:
+- value: copied exactly as printed. Use null if the field is absent, illegible, cut off, or ambiguous
+  (for example, two different candidates and no way to tell which is meant). A null is always better
+  than a guess. Never derive a date of birth from an age. Never complete a partial number.
+- source_quote: the exact contiguous text from the page that contains the value, copied character
+  for character, including its label where it is on the same line (e.g. "Prescriber NPI: 1234567893").
+  The value must appear inside the quote exactly as you gave it. Null if value is null.
+- page: the 1-based page number where source_quote appears. Null if value is null.
+- reason_if_null: when value is null, a short reason (e.g. "no DOB field on any page"). Do not repeat
+  any patient information in this reason.
+- confidence: your confidence from 0 to 1 that the value is exactly what is printed.
+
+conflicts: search all pages. If pages print DIFFERENT values for a patient name, DOB, the ordering
+provider's name or NPI, or the visit date, list each such conflict with every differing value and its
+page. Do not pick one. Formatting differences of the same value are not conflicts.
+
+Ignore fax headers and footers, logos, and blank pages. Return only JSON matching the schema.
+"""
+
+
+def _client(api_key: str) -> genai.Client:
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=REQUEST_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(attempts=1),  # fail fast; the caller sees a clear 503
+        ),
+    )
 
 
 def extract_fields(pdf_bytes: bytes) -> ModelOutput:
-    raise ExtractionUnavailable("PDF extraction is not available yet (Gemini integration pending)")
+    settings = get_settings()
+    if not settings.gemini_api_key:
+        raise ExtractionUnavailable("GEMINI_API_KEY is not set")
+    if not settings.gemini_model:
+        raise ExtractionUnavailable("GEMINI_MODEL is not set")
+
+    # Keep a reference to the client for the whole call: if it is garbage-collected early, the SDK
+    # closes its HTTP connection before the request is sent.
+    client = _client(settings.gemini_api_key)
+    try:
+        response = client.models.generate_content(
+            model=settings.gemini_model,
+            contents=[types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"), PROMPT],
+            config=types.GenerateContentConfig(
+                temperature=0,
+                response_mime_type="application/json",
+                # Full JSON Schema (incl. additionalProperties: false). The older `response_schema`
+                # field rejects that keyword. The reply is still parsed strictly below.
+                response_json_schema=ModelOutput.model_json_schema(),
+            ),
+        )
+    except genai_errors.ClientError as exc:
+        if exc.code == 429:
+            raise ExtractionUnavailable("Gemini rate limit or quota exceeded (429); try again later") from None
+        # Bad key, unknown model, request rejected: configuration problems, not the document's fault.
+        raise ExtractionUnavailable(f"Gemini rejected the request ({exc.code} {exc.status})") from None
+    except genai_errors.ServerError as exc:
+        raise ExtractionUnavailable(f"Gemini server error ({exc.code})") from None
+    except httpx2.TimeoutException:
+        raise ExtractionUnavailable(f"Gemini did not answer within {REQUEST_TIMEOUT_MS // 1000}s") from None
+    except httpx2.HTTPError as exc:
+        raise ExtractionUnavailable(f"Could not reach Gemini ({type(exc).__name__})") from None
+    finally:
+        client.close()
+
+    return parse_model_output(getattr(response, "text", None))
+
+
+def parse_model_output(text: str | None) -> ModelOutput:
+    """Strictly parse the model's JSON. Malformed output is rejected, never repaired."""
+    if not text:
+        raise ExtractionMalformed("empty response (possibly blocked by a safety filter)")
+    try:
+        return ModelOutput.model_validate_json(text)
+    except ValidationError as exc:
+        # Report only where the schema broke, never the values (they may be PHI).
+        locations = sorted({".".join(str(p) for p in err["loc"]) or "<root>" for err in exc.errors()})
+        raise ExtractionMalformed(f"response did not match the schema at: {', '.join(locations[:5])}") from None

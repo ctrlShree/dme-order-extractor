@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,9 @@ from app.routers import orders as orders_router
 
 # Fail fast on missing required config (e.g. JWT_SECRET) instead of at first request.
 get_settings()
+
+# App logs carry order IDs and field status only, never PHI.
+logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s - %(message)s")
 
 
 @asynccontextmanager
