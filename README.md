@@ -3,8 +3,8 @@
 A REST API for a durable medical equipment supplier. It takes faxed order PDFs, extracts the
 patient and ordering-provider fields, validates them, and stores them as `Order` records.
 
-> Status: work in progress. The app currently has `GET /health`, registration/login and order CRUD.
-> PDF upload is added in a later commit.
+> Status: work in progress. Registration/login, order CRUD and the upload endpoint work. The Gemini
+> extraction call is added in the next commit; until then, uploads return 503.
 
 ## Prerequisites
 
@@ -131,6 +131,34 @@ Invoke-RestMethod -Method Patch http://localhost:8000/orders/1 -Headers $H `
 
 Invoke-RestMethod -Method Delete http://localhost:8000/orders/1 -Headers $H
 ```
+
+## Upload a PDF order
+
+`POST /orders/upload` (multipart, field name `file`) creates an order from a faxed or digital PDF.
+
+How it behaves:
+- **File checks:** the file must start with the `%PDF` magic bytes, so the declared content type doesn't
+  matter. It must be at most 20 MB, readable and not encrypted.
+- **Extraction:** the extracted fields go through the same validators as manual entry. A field that is
+  missing, unreadable or invalid is stored as **null**, never guessed. Its reason, the source text the
+  model quoted and the page number go in the order's `extraction` report, and the order is marked
+  `needs_review`.
+- **No order is created** when the extraction service is unavailable (missing key, rate limit, timeout:
+  **503**) or returns malformed output (**502**).
+
+**macOS / Linux (bash)**
+```bash
+curl -X POST http://localhost:8000/orders/upload -H "Authorization: Bearer $TOKEN" \
+  -F "file=@tests/fixtures/DME_Patient_Demo_Document_CPAP_fax.pdf;type=application/pdf"
+```
+
+**Windows (PowerShell 7+)**
+```powershell
+Invoke-RestMethod -Method Post http://localhost:8000/orders/upload -Headers $H `
+  -Form @{ file = Get-Item tests\fixtures\DME_Patient_Demo_Document_CPAP_fax.pdf }
+```
+On Windows PowerShell 5.1, which has no `-Form`, use `curl.exe` with the bash arguments above
+(replace `\` line continuations with `` ` ``).
 
 ## Test
 

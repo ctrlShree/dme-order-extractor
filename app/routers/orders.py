@@ -1,14 +1,27 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+import hashlib
+import logging
+from pathlib import PurePath
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
+from app.config import get_settings
 from app.db import get_db
+from app.extraction.llm import ExtractionMalformed, ExtractionUnavailable
+from app.extraction.pdf_text import InvalidPdf, NotAPdf, open_pdf
+from app.extraction.pipeline import extract_order
 from app.extraction.validate import REQUIRED_FIELDS, FieldResult, derive_status, validate_fields
 from app.models import Order, User
 from app.schemas import OrderCreate, OrderList, OrderOut, OrderUpdate
 
+# Never log PHI: only order IDs and per-field status.
+logger = logging.getLogger("app.orders")
+
 router = APIRouter(prefix="/orders", tags=["orders"])
+
+_CHUNK = 1024 * 1024
 
 
 def get_owned_order(order_id: int, user: User, db: Session) -> Order:
@@ -57,6 +70,67 @@ def create_order(
     db.add(order)
     db.commit()
     db.refresh(order)
+    return order
+
+
+async def _read_limited(file: UploadFile, max_bytes: int) -> bytes:
+    """Read the upload in chunks and stop as soon as it exceeds the limit."""
+    data = bytearray()
+    while chunk := await file.read(_CHUNK):
+        data += chunk
+        if len(data) > max_bytes:
+            raise HTTPException(
+                status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"File is larger than the {max_bytes // (1024 * 1024)} MB limit",
+            )
+    return bytes(data)
+
+
+@router.post("/upload", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
+async def upload_order(
+    file: UploadFile = File(..., description="A PDF order (scanned fax or digital)"),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Order:
+    """Create an order from a PDF. Fields that can't be found or fail validation are stored
+    as null, with the reason in `extraction`, and the order is marked `needs_review`."""
+    data = await _read_limited(file, get_settings().max_upload_mb * 1024 * 1024)
+    if not data:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty")
+    try:
+        reader = open_pdf(data)  # checks %PDF magic bytes, not just the content type
+    except NotAPdf as exc:
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=str(exc))
+    except InvalidPdf as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
+
+    try:
+        outcome = extract_order(data)
+    except ExtractionUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"Extraction unavailable: {exc}")
+    except ExtractionMalformed as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=f"Model returned malformed output: {exc}")
+
+    outcome.report["page_count"] = len(reader.pages)
+    order = Order(
+        owner_id=user.id,
+        **outcome.values,
+        provider_credentials=outcome.provider_credentials,
+        status=outcome.status,
+        extraction=outcome.report,
+        # Keep only the base name; Windows clients may send backslash paths.
+        source_filename=PurePath((file.filename or "upload.pdf").replace("\\", "/")).name[:255],
+        source_sha256=hashlib.sha256(data).hexdigest(),
+    )
+    db.add(order)
+    db.commit()
+    db.refresh(order)
+    logger.info(
+        "order %s created from upload: status=%s fields=%s",
+        order.id,
+        order.status,
+        {f: ("ok" if outcome.values[f] is not None else "null") for f in REQUIRED_FIELDS},
+    )
     return order
 
 

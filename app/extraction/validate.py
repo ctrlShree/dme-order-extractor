@@ -116,6 +116,30 @@ def validate_dob(raw: str | None, today: date | None = None, age_as_of: date | N
     return result
 
 
+_DOC_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})$")
+
+
+def parse_document_date(raw: str | None, today: date | None = None) -> date | None:
+    """The date an order was written (signature or visit date), used only to measure age.
+
+    Unlike a DOB, a two-digit year is read as 20YY: a fax is recent, and this date only changes
+    the wording of an age warning, never a stored field. Returns None if not a real past date.
+    """
+    if _is_blank(raw):
+        return None
+    m = _DOC_DATE_RE.match(raw.strip())
+    if not m:
+        return None
+    year = int(m.group(3))
+    if year < 100:
+        year += 2000
+    try:
+        d = date(year, int(m.group(1)), int(m.group(2)))
+    except ValueError:
+        return None
+    return d if d <= (today or date.today()) else None
+
+
 # ---------------- Names ----------------
 
 def _clean_spaces(s: str) -> str:
