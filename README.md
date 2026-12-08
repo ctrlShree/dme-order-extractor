@@ -3,8 +3,8 @@
 A REST API for a durable medical equipment supplier. It takes faxed order PDFs, extracts the
 patient and ordering-provider fields, validates them, and stores them as `Order` records.
 
-> Status: work in progress. The app currently has `GET /health` and user registration/login.
-> Orders and PDF upload are added in later commits.
+> Status: work in progress. The app currently has `GET /health`, registration/login and order CRUD.
+> PDF upload is added in a later commit.
 
 ## Prerequisites
 
@@ -78,6 +78,58 @@ $TOKEN = (Invoke-RestMethod -Method Post http://localhost:8000/auth/token `
   -Body @{ username = "demo"; password = "demo-password-1" }).access_token
 
 Invoke-RestMethod http://localhost:8000/auth/me -Headers @{ Authorization = "Bearer $TOKEN" }
+```
+
+## Orders
+
+Each user sees only their own orders. Requesting another user's order returns 404.
+
+| Method | Path | |
+|---|---|---|
+| `POST` | `/orders` | Create an order from JSON (manual entry) |
+| `GET` | `/orders?limit=50&offset=0` | List your orders, newest first (`limit` 1–100) |
+| `GET` | `/orders/{id}` | One order |
+| `PATCH` | `/orders/{id}` | Change only the fields you send; send `null` to clear a field |
+| `DELETE` | `/orders/{id}` | Delete an order |
+
+Manual entries go through the same validators as PDF extraction:
+- **DOB** must be `MM/DD/YYYY` in requests. Responses return it as an ISO date (`YYYY-MM-DD`).
+- **NPI** must pass the CMS Luhn check.
+- **Provider credentials** such as "MD" or "D.P.M" are split into `provider_credentials`.
+
+If any field fails, the request returns **422** listing each failing field and why, and nothing is saved.
+
+You can't set `status` yourself. It is `complete` only when all five fields (patient first name, last name,
+DOB, provider name and NPI) are present and valid; otherwise it is `needs_review`.
+
+**macOS / Linux (bash)**
+```bash
+curl -X POST http://localhost:8000/orders -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"patient_first_name": "Ada", "patient_last_name": "Lovelace", "patient_dob": "12/10/1955",
+       "provider_name": "Jane Doe MD", "provider_npi": "1234567893"}'
+
+curl "http://localhost:8000/orders?limit=10" -H "Authorization: Bearer $TOKEN"
+
+curl -X PATCH http://localhost:8000/orders/1 -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"provider_npi": null}'
+
+curl -X DELETE http://localhost:8000/orders/1 -H "Authorization: Bearer $TOKEN"
+```
+
+**Windows (PowerShell)**
+```powershell
+$H = @{ Authorization = "Bearer $TOKEN" }
+Invoke-RestMethod -Method Post http://localhost:8000/orders -Headers $H -ContentType "application/json" `
+  -Body '{"patient_first_name": "Ada", "patient_last_name": "Lovelace", "patient_dob": "12/10/1955",
+          "provider_name": "Jane Doe MD", "provider_npi": "1234567893"}'
+
+Invoke-RestMethod "http://localhost:8000/orders?limit=10" -Headers $H
+
+Invoke-RestMethod -Method Patch http://localhost:8000/orders/1 -Headers $H `
+  -ContentType "application/json" -Body '{"provider_npi": null}'
+
+Invoke-RestMethod -Method Delete http://localhost:8000/orders/1 -Headers $H
 ```
 
 ## Test

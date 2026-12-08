@@ -202,6 +202,31 @@ def validate_provider_name(raw: str | None) -> tuple[FieldResult, str | None]:
 REQUIRED_FIELDS = ("patient_first_name", "patient_last_name", "patient_dob", "provider_name", "provider_npi")
 
 
+def validate_fields(
+    raw: dict[str, str | None], age_as_of: date | None = None
+) -> tuple[dict[str, FieldResult], str | None]:
+    """Validate whichever of the five order fields are present in `raw`.
+
+    Returns per-field results and, if `provider_name` was given, its stripped credentials.
+    """
+    results: dict[str, FieldResult] = {}
+    credentials = None
+    for key, value in raw.items():
+        if key == "patient_first_name":
+            results[key] = validate_person_name(value, "Patient first name")
+        elif key == "patient_last_name":
+            results[key] = validate_person_name(value, "Patient last name")
+        elif key == "patient_dob":
+            results[key] = validate_dob(value, age_as_of=age_as_of)
+        elif key == "provider_name":
+            results[key], credentials = validate_provider_name(value)
+        elif key == "provider_npi":
+            results[key] = validate_npi(value)
+        else:
+            raise KeyError(f"Unknown order field: {key}")
+    return results, credentials
+
+
 def derive_status(results: dict[str, FieldResult]) -> str:
     """`complete` only when all five required fields are present and valid; warnings don't block."""
     if all(f in results and results[f].ok for f in REQUIRED_FIELDS):
