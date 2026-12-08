@@ -46,7 +46,8 @@ uvicorn app.main:app --reload
 On first start the app creates a SQLite file, `dme_orders.db`, in the project folder. There are no
 migrations: if the schema changes, delete that file and restart.
 
-Open http://localhost:8000/docs for interactive API docs, or check liveness:
+Open http://localhost:8000/docs for interactive API docs (http://localhost:8000/ redirects there), or
+check liveness:
 
 ```bash
 curl http://localhost:8000/health
