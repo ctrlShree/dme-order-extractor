@@ -3,11 +3,12 @@
 A REST API for a durable medical equipment supplier. It takes faxed order PDFs, extracts the
 patient and ordering-provider fields, validates them, and stores them as `Order` records.
 
-> Status: work in progress. Registration/login, order CRUD and PDF upload with Gemini extraction work.
+> Built as a timeboxed take-home MVP: registration/login, owner-scoped order CRUD, and PDF upload with Gemini extraction and evidence checks.
 
 ## Prerequisites
 
-- Python 3.11+ (developed on 3.13)
+- Python 3.13 (tested). 3.11 or newer should work but was not tested.
+- The macOS/Linux commands in this README are written out but were only tested on Windows.
 - Optional: a free Gemini API key from [Google AI Studio](https://aistudio.google.com). You need it only
   for PDF upload; everything else, including the test suite, runs without one.
 
@@ -16,7 +17,7 @@ patient and ordering-provider fields, validates them, and stores them as `Order`
 **Windows (PowerShell)**
 ```powershell
 python -m venv .venv
-.venv\Scripts\Activate.ps1
+.venv\Scripts\Activate.ps1   # if blocked: Set-ExecutionPolicy -Scope Process Bypass
 pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
@@ -107,7 +108,7 @@ DOB, provider name and NPI) are present and valid; otherwise it is `needs_review
 curl -X POST http://localhost:8000/orders -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"patient_first_name": "Ada", "patient_last_name": "Lovelace", "patient_dob": "12/10/1955",
-       "provider_name": "Jane Doe MD", "provider_npi": "1234567893"}'
+       "provider_name": "Grace Hopper MD", "provider_npi": "1234567893"}'
 
 curl "http://localhost:8000/orders?limit=10" -H "Authorization: Bearer $TOKEN"
 
@@ -122,7 +123,7 @@ curl -X DELETE http://localhost:8000/orders/1 -H "Authorization: Bearer $TOKEN"
 $H = @{ Authorization = "Bearer $TOKEN" }
 Invoke-RestMethod -Method Post http://localhost:8000/orders -Headers $H -ContentType "application/json" `
   -Body '{"patient_first_name": "Ada", "patient_last_name": "Lovelace", "patient_dob": "12/10/1955",
-          "provider_name": "Jane Doe MD", "provider_npi": "1234567893"}'
+          "provider_name": "Grace Hopper MD", "provider_npi": "1234567893"}'
 
 Invoke-RestMethod "http://localhost:8000/orders?limit=10" -Headers $H
 
@@ -175,8 +176,7 @@ How it behaves:
 - **If pages disagree** on a field (e.g. two different DOBs), it is stored as null with the conflict
   noted. The service never picks one.
 
-A typical upload takes 20–40 seconds: one extraction call, plus up to 5 parallel check calls for a
-scanned fax.
+An upload takes 20–80 seconds: one extraction call, plus for a scanned fax up to five check calls (four at a time). A check that hits a rate limit is retried once.
 
 **macOS / Linux (bash)**
 ```bash
@@ -209,7 +209,7 @@ The tests mock the Gemini call, so they need no API key or network access. Even 
 - a blank page.
 
 The mocked version replays a real Gemini answer. To also run it against the live API, export your key in
-the shell (this costs one request from your quota):
+the shell. This uses up to seven requests from your quota: one extraction plus the scan checks.
 
 **macOS / Linux (bash)**
 ```bash
@@ -247,8 +247,28 @@ itself (bad model name, bad key), the test fails.
     - the NPI with its check digit "corrected" to pass Luhn (it transcribed the real digit instead),
     - a one-letter misspelling of the patient's name.
   - Orders marked `needs_review` still need a human.
+- **Invalid manual edits are rejected, not nulled.** An upload stores a failing field as null with
+  the reason. A `POST`/`PATCH` with an invalid field returns 422 and saves nothing, because the person
+  is there to fix it, and silently dropping what they typed would lose data.
+- **Invalid values are never corrected.** An NPI failing the Luhn check is not "fixed", even when only
+  the last digit is off. A two-digit DOB year is rejected, because the century is unknown. A date
+  that doesn't exist is rejected.
+- **Age is a warning, measured as of the document.** Age over 120 doesn't block an order. It is
+  computed from the DOB as of the order's date, never read from an "AGE" field on the page.
+- **Other users' orders return 404, not 403**, so order IDs don't reveal what exists.
+- **Uploaded PDFs are not stored.** Only the file name and SHA-256 are kept. Logs carry order IDs and
+  per-field ok/null status, never names, DOBs, NPIs or document text.
 
 ## Known limitations
+
+- **A Luhn-valid NPI is not proven real.** The check digit catches typos and misreads, but the API
+  doesn't look the NPI up in the CMS NPPES registry or confirm it belongs to the named prescriber.
+- **Strict labels mean some correct values come back null.** See Design decisions. A human fills
+  them in with `PATCH`.
+- **Free-tier rate limits.** A burst of uploads can hit Gemini's per-minute limit. An extraction that's
+  rate-limited returns 503. A check that's rate-limited twice leaves that field null.
+- **SQLite with no migrations.** Fine for a single local process. Swapping `DATABASE_URL` to Postgres
+  is a one-line change, but schema changes need the DB file deleted.
 
 - **Uploads are synchronous.** `POST /orders/upload` holds the request open while Gemini runs: one
   extraction call, plus the check calls for a scanned fax. In testing that took **20–80 seconds**; each
